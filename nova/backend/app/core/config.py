@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     app_name: str = "NOVA API"
     environment: str = "development"
     database_url: str = "postgresql+asyncpg://nova:nova@localhost:5432/nova"
+    supabase_url: str = ""
+    supabase_key: str = ""
     jwt_secret_key: str = Field(min_length=32)
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = Field(default=15, ge=1, le=1440)

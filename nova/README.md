@@ -1,33 +1,94 @@
-# NOVA — Part 2: LiveKit Realtime Voice Integration
+# NOVA — Autonomous AI Voice Assistant
 
-This directory is the isolated NOVA monorepo. Part 1 provides the FastAPI service, PostgreSQL persistence, Alembic migrations, JWT authentication, HTTP-only refresh cookies, and a small Next.js/Tailwind client. Part 2 adds LiveKit realtime transport only; LLM reasoning, tools, agents beyond the transport worker, STT, TTS, RAG, MCP, and memory remain out of scope.
+NOVA is a full-stack, privacy-first AI voice assistant with real-time voice
+interaction, multi-agent reasoning, enterprise RAG, persistent memory,
+human-in-the-loop safety, and production observability.
 
-## Run locally with Docker Compose
+## Architecture Overview
 
-Requirements:
+```
+┌─────────────┐     WebSocket/HTTP      ┌──────────────────┐
+│   Next.js   │ ◄──────────────────────► │   FastAPI API    │
+│  Frontend   │       REST + CORS       │    (Backend)     │
+│  :3000      │                         │    :8000         │
+└──────┬──────┘                         └──────┬───────────┘
+       │ LiveKit Client SDK                    │
+       │                                       │
+       ▼                                       ▼
+┌─────────────┐                         ┌──────────────────┐
+│  LiveKit    │ ◄─── Agent Protocol ──► │  Voice Agent     │
+│  Cloud      │     (audio stream)      │  Worker          │
+└─────────────┘                         └──────┬───────────┘
+                                               │
+                              ┌────────────────┼────────────────┐
+                              ▼                ▼                ▼
+                        ┌──────────┐    ┌──────────┐    ┌──────────┐
+                        │ STT      │    │ LLM      │    │ TTS      │
+                        │ Whisper  │    │ Ollama   │    │ Piper    │
+                        └──────────┘    └──────────┘    └──────────┘
+                                               │
+                              ┌────────────────┼────────────────┐
+                              ▼                ▼                ▼
+                        ┌──────────┐    ┌──────────┐    ┌──────────┐
+                        │ Agent    │    │ Tools &  │    │ RAG &    │
+                        │ Router   │    │ MCP      │    │ Memory   │
+                        └──────────┘    └──────────┘    └──────────┘
+                                                               │
+                                                        ┌──────┴──────┐
+                                                        │  PostgreSQL │
+                                                        │  + pgvector │
+                                                        │  + Redis    │
+                                                        └─────────────┘
+```
 
-- Docker Desktop with Compose
-- Ports `3000`, `5432`, and `8000` available
-- A LiveKit Cloud project with its WebSocket URL, API key, and API secret
+### Implemented Parts (1–10)
 
-From this directory:
+| Part | Feature | Key Modules |
+|------|---------|-------------|
+| 1 | Auth & Foundation | JWT, bcrypt, refresh cookies, Alembic, RBAC |
+| 2 | LiveKit Voice Transport | WebSocket rooms, audio streaming, reconnection |
+| 3 | STT / LLM / TTS Pipeline | Whisper, Ollama, Piper with mock fallbacks |
+| 4 | Multi-Agent System | Agent router, specialized agents, interruption |
+| 5 | Tools & MCP | Tool registry, MCP adapter, file/web/report tools |
+| 6 | Enterprise RAG | Document upload, chunking, pgvector embeddings |
+| 7 | Persistent Memory | Short-term session + long-term vector memory |
+| 8 | Security & HITL | Rate limiting, RBAC, audit logging, confirmation |
+| 9 | Observability | Analytics dashboard, turn metrics, structured logging |
+| 10 | Docker, CI/CD & Deployment | Multi-stage Dockerfiles, Compose, GitHub Actions |
+
+---
+
+## Local Development Setup
+
+### Prerequisites
+
+- **Docker Desktop** with Compose v2
+- Ports `3000`, `5432`, `6379`, and `8000` available
+- A **LiveKit Cloud** project (WebSocket URL, API key, API secret)
+- **Ollama** running locally (for LLM + embeddings): `ollama pull llama3.1 && ollama pull nomic-embed-text`
+
+### Quick Start with Docker Compose
 
 ```powershell
+# From the nova/ directory:
 Copy-Item .env.example .env
+# Edit .env — fill in LiveKit credentials and change default passwords
 docker compose up --build
 ```
 
-Before starting, replace the LiveKit placeholders in `.env` with credentials from your LiveKit Cloud project. The `voice-agent` service registers the `nova-voice` worker and is dispatched automatically when the authenticated browser joins its private room.
+| Service | URL |
+|---------|-----|
+| Frontend | http://localhost:3000 |
+| Backend API | http://localhost:8000 |
+| API Docs | http://localhost:8000/docs |
+| Health Check | http://localhost:8000/health |
 
-Open `http://localhost:3000/voice` for the Voice Workspace. The API is available at `http://localhost:8000`, with interactive docs at `http://localhost:8000/docs` and a health check at `http://localhost:8000/health`.
+The backend container automatically runs `alembic upgrade head` before starting.
+PostgreSQL data is persisted in the `postgres_data` Docker volume.
 
-The backend container runs `alembic upgrade head` before starting FastAPI. It does not create tables during application startup. PostgreSQL data is kept in the `postgres_data` named volume.
+### Run Without Docker
 
-For anything beyond local development, replace all example passwords/secrets in `.env` with unique values. Set `SECURE_COOKIES=true` when the API is served over HTTPS.
-
-## Run the backend without Docker
-
-Use Python 3.11 (the project intentionally targets `>=3.11,<3.12`):
+**Backend:**
 
 ```powershell
 cd backend
@@ -35,63 +96,239 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
-```
 
-Start PostgreSQL separately, then copy the template into the backend directory and change `DATABASE_URL` to use `localhost` instead of `postgres`:
-
-```powershell
+# Start PostgreSQL separately, then:
 Copy-Item ..\.env.example .env
-```
-
-Edit `backend\.env` so its database URL is:
-
-```text
-postgresql+asyncpg://nova:change-me-postgres-password@localhost:5432/nova
-```
-
-Then run the migration and server from `backend`:
-
-```powershell
+# Edit .env: change postgres hostname to localhost
 alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
-In a second terminal, run the LiveKit worker if it is not running through Compose:
+**Voice Agent Worker** (separate terminal):
 
 ```powershell
 python -m app.voice.worker start
 ```
 
-The worker uses the LiveKit Agents `AgentServer` lifecycle and subscribes to microphone audio with `AudioStream`. It uses an RMS silence detector, replays the captured PCM through a published `AudioSource`, and sends the scripted `I heard you` acknowledgement over a reliable LiveKit data message. This intentionally avoids STT/LLM/TTS dependencies; Part 3 can replace this transport echo with spoken output.
-
-Run the backend tests without a live database:
+**Frontend:**
 
 ```powershell
-python -m pytest
+cd frontend
+npm ci
+npm run dev
 ```
 
-Tests inject an in-memory SQLite database. Production schema changes must be represented by a new Alembic revision.
+**Run Tests:**
 
-## Authentication API
+```powershell
+cd backend
+python -m pytest -v   # 112 tests, uses in-memory SQLite
+```
 
-- `POST /auth/register` — create a user, return an access token, and set a refresh cookie.
-- `POST /auth/login` — authenticate and issue an access token plus refresh cookie.
-- `POST /auth/refresh` — rotate the refresh cookie and return a new access token.
-- `POST /auth/logout` — revoke the current refresh token and clear the cookie.
-- `GET /auth/me` — return the current user; requires `Authorization: Bearer <access_token>`.
+---
 
-## Voice API
+## Required Environment Variables
 
-- `POST /voice/token` — requires the authenticated access token and returns a LiveKit participant token, server URL, and private per-user room details.
+See [`.env.example`](.env.example) for the full template. Critical variables:
 
-The browser uses `livekit-client` to connect, publishes the microphone with `setMicrophoneEnabled`, attaches agent audio tracks, and listens for active-speaker, acknowledgement, and reconnection events. LiveKit's client SDK automatically retries brief connection interruptions; the page also requests a fresh token and retries after an unrecoverable disconnect.
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `POSTGRES_DB` | PostgreSQL database name | ✓ |
+| `POSTGRES_USER` | PostgreSQL username | ✓ |
+| `POSTGRES_PASSWORD` | PostgreSQL password | ✓ |
+| `DATABASE_URL` | SQLAlchemy async connection string | ✓ |
+| `JWT_SECRET_KEY` | ≥32 char random secret for JWT signing | ✓ |
+| `LIVEKIT_URL` | LiveKit Cloud WebSocket URL | ✓ |
+| `LIVEKIT_API_KEY` | LiveKit Cloud API key | ✓ |
+| `LIVEKIT_API_SECRET` | LiveKit Cloud API secret | ✓ |
+| `OLLAMA_BASE_URL` | Ollama server URL | defaults to localhost:11434 |
+| `OLLAMA_MODEL` | LLM model name | defaults to llama3.1 |
+| `FRONTEND_ORIGIN` | CORS origin for frontend | defaults to localhost:3000 |
+| `NEXT_PUBLIC_API_URL` | Backend API URL for browser | defaults to localhost:8000 |
 
-Passwords are stored only as bcrypt hashes. Refresh tokens are stored server-side as SHA-256 hashes, so logout can invalidate them without persisting the raw cookie value.
+---
 
-## Assumptions and remaining TODOs
+## CI/CD Overview
 
-- Registration signs the user in immediately, matching the frontend flow.
-- The access token is held in frontend session state; the browser refreshes it after a reload using the HTTP-only cookie.
-- Refresh tokens rotate on refresh and are revoked on logout. Local HTTP uses `SECURE_COOKIES=false`; HTTPS deployments must enable it.
-- Email verification, password reset, login throttling, CSRF hardening for broader cookie usage, account recovery, OAuth, production secret management, and observability remain TODO for later security/auth work.
-- A human-spoken acknowledgement, STT, LLM, TTS, and richer turn handling remain TODO for Part 3; Part 2 intentionally publishes an audio echo plus a data acknowledgement.
+GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every push and PR:
+
+```
+push/PR → Backend Lint (ruff + pyright) ─┐
+                                          ├→ Backend Tests (112+) ─┐
+push/PR → Frontend Lint (tsc)      ──────┘                         │
+                                                                    ├→ Security Scan (pip-audit, npm audit, gitleaks)
+                                                                    ├→ Docker Build (backend, agent, frontend)
+                                                                    └→ Deploy to LiveKit Cloud (main branch only)
+```
+
+### Jobs
+
+1. **Backend Lint & Type Check** — `ruff check`, `ruff format --check`, `pyright`
+2. **Frontend Lint & Type Check** — `npx tsc --noEmit`
+3. **Backend Tests** — `pytest -v` (112+ tests against in-memory SQLite)
+4. **Security Scan** — `pip-audit`, `npm audit`, `gitleaks` secret scanning
+5. **Docker Build** — Builds all three images (backend, agent worker, frontend)
+6. **Deploy** — Gated to `main` branch merges only; deploys agent worker to LiveKit Cloud
+
+---
+
+## LiveKit Cloud Deployment
+
+### Prerequisites
+
+1. Install the **LiveKit CLI** (`lk`):
+   ```bash
+   # macOS/Linux
+   curl -sSL https://get.livekit.io/cli | bash
+
+   # Windows (via npm)
+   npm i -g @livekit/cli
+   ```
+
+2. Authenticate with your LiveKit Cloud project:
+   ```bash
+   lk cloud auth
+   ```
+
+3. Set your project credentials:
+   ```bash
+   export LIVEKIT_URL=wss://your-project.livekit.cloud
+   export LIVEKIT_API_KEY=your-api-key
+   export LIVEKIT_API_SECRET=your-api-secret
+   ```
+
+### Deploy the Agent Worker
+
+```bash
+# From the nova/ directory:
+lk cloud deploy \
+  --agent-name nova-voice \
+  --dockerfile backend/Dockerfile.agent \
+  ./backend
+```
+
+### Configure Environment Variables in LiveKit Cloud
+
+In the LiveKit Cloud dashboard, set the following environment variables for
+your deployed agent:
+
+- `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`
+- `DATABASE_URL` (pointing to your production PostgreSQL + pgvector)
+- `JWT_SECRET_KEY`
+- `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (or use a cloud LLM endpoint)
+- RAG and memory settings as needed
+
+### Assumptions & TODOs for Production
+
+- A production PostgreSQL instance with pgvector must be provisioned and
+  accessible from LiveKit Cloud's network.
+- An LLM provider accessible over the network (Ollama on a VM, or switch
+  to a cloud API like OpenAI/Anthropic).
+- TLS certificates and `SECURE_COOKIES=true` for HTTPS.
+- A real domain with DNS pointing to the frontend deployment.
+- Redis instance for production session/rate-limit state.
+- Secret management via LiveKit Cloud environment or a vault service.
+
+---
+
+## Project Structure
+
+```
+nova/
+├── .env.example              # Environment variable template
+├── .gitignore
+├── docker-compose.yml        # Full local dev stack
+├── README.md                 # This file
+├── .github/workflows/
+│   └── ci.yml                # GitHub Actions CI/CD pipeline
+├── backend/
+│   ├── Dockerfile            # Multi-stage production image
+│   ├── Dockerfile.agent      # LiveKit agent worker image
+│   ├── pyproject.toml        # Python dependencies
+│   ├── alembic.ini           # Alembic config
+│   ├── alembic/              # Database migrations
+│   ├── app/
+│   │   ├── main.py           # FastAPI application
+│   │   ├── core/             # Config, logging, security
+│   │   ├── db/               # SQLAlchemy models, session
+│   │   ├── api/              # REST routers (auth, voice, docs, memory, admin, analytics)
+│   │   ├── services/         # Business logic (auth, voice, metrics)
+│   │   ├── middleware/       # CORS, rate limiting, correlation IDs
+│   │   ├── agents/           # Multi-agent system (router, registry, specialized)
+│   │   ├── tools/            # Tool registry + builtins (file, web, report, RAG)
+│   │   ├── mcp/              # Model Context Protocol adapter
+│   │   ├── rag/              # Document processing, embeddings, retrieval
+│   │   ├── memory/           # Short-term + long-term memory
+│   │   ├── voice/            # Pipeline, providers (Whisper, Ollama, Piper), worker
+│   │   └── integrations/     # Supabase client
+│   └── tests/                # 112+ pytest tests
+├── frontend/
+│   ├── Dockerfile            # Multi-stage production image (standalone)
+│   ├── package.json
+│   ├── next.config.mjs       # output: standalone
+│   ├── app/                  # Next.js App Router pages
+│   │   ├── page.tsx          # Public landing page + authenticated dashboard
+│   │   ├── login/            # Sign-in page
+│   │   ├── register/         # Registration page
+│   │   ├── voice/            # Voice workspace (LiveKit client)
+│   │   ├── knowledge/        # Document management (RAG)
+│   │   ├── memory/           # Memory management
+│   │   ├── security/         # Audit logs (admin)
+│   │   ├── analytics/        # Analytics dashboard (admin)
+│   │   └── settings/         # Account & theme settings
+│   ├── components/           # React components
+│   ├── hooks/                # Custom hooks (useAuth)
+│   ├── lib/                  # API client
+│   └── types/                # TypeScript type definitions
+```
+
+---
+
+## API Endpoints
+
+### Auth
+- `POST /auth/register` — Create account, return access token + refresh cookie
+- `POST /auth/login` — Authenticate, return access token + refresh cookie
+- `POST /auth/refresh` — Rotate refresh cookie, return new access token
+- `POST /auth/logout` — Revoke refresh token, clear cookie
+- `GET /auth/me` — Current user profile
+
+### Voice
+- `POST /voice/token` — LiveKit participant token for voice workspace
+
+### Documents (RAG)
+- `GET /documents` — List uploaded documents
+- `POST /documents` — Upload a document (multipart)
+- `DELETE /documents/{id}` — Delete a document and its chunks
+
+### Memory
+- `GET /memory` — List long-term memories
+- `DELETE /memory/{id}` — Delete a specific memory
+- `DELETE /memory` — Clear all memories
+- `PATCH /memory/settings` — Toggle memory enabled/disabled
+
+### Admin
+- `GET /admin/audit-logs` — Audit log listing (admin only)
+- `GET /admin/users` — User listing (admin only)
+
+### Analytics
+- `GET /analytics/overview` — Pipeline overview metrics
+- `GET /analytics/agents` — Agent routing analytics
+- `GET /analytics/tools` — Tool execution analytics
+
+### System
+- `GET /health` — Health check
+
+---
+
+## Security Notes
+
+- Passwords are stored as bcrypt hashes only.
+- Refresh tokens are stored as SHA-256 hashes.
+- HTTP-only cookies for refresh tokens; `SECURE_COOKIES=true` for HTTPS.
+- Rate limiting on auth and API endpoints.
+- Secure headers middleware (HSTS, X-Content-Type-Options, etc.).
+- Correlation ID middleware for request tracing.
+- High-risk tool actions require human confirmation (HITL).
+- Full audit logging for tool executions and admin actions.
+- No secrets committed anywhere in the repository.

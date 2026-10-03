@@ -3,6 +3,11 @@ import type { VoiceTokenResponse } from "@/types/voice";
 import type { DocumentListResponse, KnowledgeDocument } from "@/types/rag";
 import type { MemoryListResponse, MemorySettings } from "@/types/memory";
 import type { AuditLogListResponse, UserListResponse } from "@/types/admin";
+import type {
+  AnalyticsOverview,
+  AgentAnalyticsResponse,
+  ToolAnalyticsResponse,
+} from "@/types/analytics";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -147,3 +152,22 @@ export function listUsers(accessToken: string): Promise<UserListResponse> {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 }
+
+export function getAnalyticsOverview(accessToken: string): Promise<AnalyticsOverview> {
+  return request<AnalyticsOverview>("/analytics/overview", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export function getAgentAnalytics(accessToken: string): Promise<AgentAnalyticsResponse> {
+  return request<AgentAnalyticsResponse>("/analytics/agents", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export function getToolAnalytics(accessToken: string): Promise<ToolAnalyticsResponse> {
+  return request<ToolAnalyticsResponse>("/analytics/tools", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+

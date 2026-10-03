@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, Uuid, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, Uuid, func
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -166,3 +166,46 @@ class UserMemorySettings(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class UsageRecord(Base):
+    """Conversation turn telemetry and performance metrics.
+
+    Note: Strictly stores latency, usage, and routing metrics. Never stores
+    raw conversation content, transcripts, or personal data.
+    """
+
+    __tablename__ = "usage_records"
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    session_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    turn_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    agent_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    routing_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Stage Latencies (milliseconds)
+    stt_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    llm_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tts_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tool_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_turn_latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+
+    # Tool Execution Telemetry
+    tool_name: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    tool_success: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+    # Token Usage
+    token_usage_prompt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_usage_completion: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_usage_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # Error Tracking
+    error_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+

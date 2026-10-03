@@ -1,0 +1,105 @@
+"""Admin-only analytics endpoints for latency, tool usage, and agent routing telemetry."""
+
+from __future__ import annotations
+
+from typing import Any
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import get_current_admin
+from app.db.models import User
+from app.db.session import get_db
+from app.services.metrics import metrics_tracker
+
+router = APIRouter(prefix="/analytics", tags=["analytics"])
+
+
+# ─── Response Schemas ────────────────────────────────────────────────
+
+
+class LatencyBreakdown(BaseModel):
+    stt: float
+    llm: float
+    tts: float
+    tool: float
+    total: float
+
+
+class AnalyticsOverviewResponse(BaseModel):
+    total_sessions: int
+    total_turns: int
+    avg_latencies: LatencyBreakdown
+    error_rate: float
+    total_errors: int
+
+
+class AgentMetricItem(BaseModel):
+    agent_name: str
+    count: int
+    percentage: float
+    avg_latency_ms: float
+
+
+class AgentAnalyticsResponse(BaseModel):
+    agents: list[AgentMetricItem]
+    total_turns: int
+
+
+class ToolMetricItem(BaseModel):
+    tool_name: str
+    calls: int
+    success_count: int
+    failure_count: int
+    success_rate: float
+    avg_execution_time_ms: float
+
+
+class ToolAnalyticsResponse(BaseModel):
+    tools: list[ToolMetricItem]
+    total_tool_calls: int
+
+
+# ─── Endpoints ───────────────────────────────────────────────────────
+
+
+@router.get("/overview", response_model=AnalyticsOverviewResponse)
+async def get_analytics_overview(
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> AnalyticsOverviewResponse:
+    """Return aggregated turn volume, error rates, and stage-by-stage latencies (admin only)."""
+    data = await metrics_tracker.get_overview(db=db)
+    return AnalyticsOverviewResponse(
+        total_sessions=data["total_sessions"],
+        total_turns=data["total_turns"],
+        avg_latencies=LatencyBreakdown(**data["avg_latencies"]),
+        error_rate=data["error_rate"],
+        total_errors=data["total_errors"],
+    )
+
+
+@router.get("/agents", response_model=AgentAnalyticsResponse)
+async def get_agent_analytics(
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> AgentAnalyticsResponse:
+    """Return multi-agent routing breakdown, distribution, and latencies (admin only)."""
+    data = await metrics_tracker.get_agent_breakdown(db=db)
+    return AgentAnalyticsResponse(
+        agents=[AgentMetricItem(**a) for a in data["agents"]],
+        total_turns=data["total_turns"],
+    )
+
+
+@router.get("/tools", response_model=ToolAnalyticsResponse)
+async def get_tool_analytics(
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ToolAnalyticsResponse:
+    """Return tool usage counts, success/failure rates, and execution durations (admin only)."""
+    data = await metrics_tracker.get_tool_metrics(db=db)
+    return ToolAnalyticsResponse(
+        tools=[ToolMetricItem(**t) for t in data["tools"]],
+        total_tool_calls=data["total_tool_calls"],
+    )

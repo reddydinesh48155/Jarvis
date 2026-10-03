@@ -7,12 +7,15 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
+from uuid import uuid4
 
 from app.agents.base import AgentContext, BaseAgent
 from app.agents.registry import create_default_registry
 from app.agents.router import AgentRouter
 from app.core.config import settings
+from app.core.logging import set_log_context
 from app.memory.service import MemoryService
+from app.services.metrics import MetricsTracker, TurnMetricsData, metrics_tracker as default_metrics_tracker
 from app.tools.audit import audit_logger
 from app.tools.base import PermissionLevel
 from app.tools.registry import ToolRegistry, create_default_tool_registry
@@ -32,7 +35,7 @@ _DECLINE_KEYWORDS = {"no", "cancel", "stop", "don't", "nevermind", "nope", "deny
 
 
 class VoicePipeline:
-    """End-to-end voice conversational pipeline with multi-agent routing and interruption."""
+    """End-to-end voice conversational pipeline with multi-agent routing, interruption, and observability."""
 
     def __init__(
         self,
@@ -43,6 +46,8 @@ class VoicePipeline:
         tool_registry: ToolRegistry | None = None,
         memory_service: MemoryService | None = None,
         user_id: str | None = None,
+        session_id: str | None = None,
+        metrics_tracker: MetricsTracker | None = None,
         on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_audio_chunk: Callable[[bytes], Awaitable[None]] | None = None,
     ) -> None:
@@ -52,17 +57,21 @@ class VoicePipeline:
         self.router = router or AgentRouter(registry=create_default_registry(), llm=llm)
         self.tool_registry = tool_registry or create_default_tool_registry()
         self.memory_service = memory_service or MemoryService()
+        self.session_id = session_id or str(uuid4())
+        self.metrics_tracker = metrics_tracker or default_metrics_tracker
         self.on_event = on_event
         self.on_audio_chunk = on_audio_chunk
 
         self.context = AgentContext(
             user_id=user_id,
+            session_id=self.session_id,
             tool_registry=self.tool_registry,
             on_tool_event=self._emit,
         )
         self.active_agent: BaseAgent = self.router.registry.get_default()
         self._current_turn_task: asyncio.Task[None] | None = None
         self._is_interrupted = False
+        self._turn_counter = 0
         self._pending_memory_content: str | None = None
         self._pending_memory_category: str | None = None
         # Human-in-the-loop tool confirmation (Part 8)
@@ -93,6 +102,9 @@ class VoicePipeline:
 
     async def process_audio_turn(self, audio_data: bytes, sample_rate: int = 16000) -> None:
         """Coordinate a complete speech-in -> agent -> speech-out turn with cancellation support."""
+        # Set correlation context for structured logging
+        set_log_context(session_id=self.session_id, conversation_id=self.session_id)
+
         # Cancel any previous turn that might still be running
         self.interrupt()
         self._is_interrupted = False
@@ -109,13 +121,31 @@ class VoicePipeline:
             self._current_turn_task = None
 
     async def _run_turn(self, audio_data: bytes, sample_rate: int) -> None:
+        turn_start_time = time.perf_counter()
+        turn_metrics = TurnMetricsData(
+            session_id=self.session_id,
+            conversation_id=self.session_id,
+            user_id=self.context.user_id,
+            turn_index=self._turn_counter,
+            agent_name=self.active_agent.name,
+        )
+        self._turn_counter += 1
+
         # Step 1: STT
         await self._set_state("thinking")
 
+        stt_start_time = time.perf_counter()
         try:
             transcript = await self.stt.transcribe(audio_data, sample_rate=sample_rate)
             transcript = transcript.strip()
+            turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
         except Exception as exc:
+            turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
+            turn_metrics.error_type = "stt_error"
+            turn_metrics.error_count = 1
+            turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+            await self.metrics_tracker.record_turn(turn_metrics)
+
             logger.exception("STT failure during voice turn")
             await self._emit({
                 "type": "error",
@@ -175,9 +205,14 @@ class VoicePipeline:
                     if self._is_interrupted:
                         break
                     if self.on_audio_chunk is not None:
-                        await self.on_audio_chunk(audio_chunk)
+                        try:
+                            await self.on_audio_chunk(audio_chunk)
+                        except Exception as exc:
+                            logger.warning("audio playback error: %s", exc)
                 if not self._is_interrupted:
                     await self._set_state("listening")
+                turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+                await self.metrics_tracker.record_turn(turn_metrics)
                 return
 
             if any(kw in lower for kw in _CONFIRM_KEYWORDS):
@@ -219,9 +254,14 @@ class VoicePipeline:
                     if self._is_interrupted:
                         break
                     if self.on_audio_chunk is not None:
-                        await self.on_audio_chunk(audio_chunk)
+                        try:
+                            await self.on_audio_chunk(audio_chunk)
+                        except Exception as exc:
+                            logger.warning("audio playback error: %s", exc)
                 if not self._is_interrupted:
                     await self._set_state("listening")
+                turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+                await self.metrics_tracker.record_turn(turn_metrics)
                 return
             else:
                 # Unclear response — ask again
@@ -232,9 +272,14 @@ class VoicePipeline:
                     if self._is_interrupted:
                         break
                     if self.on_audio_chunk is not None:
-                        await self.on_audio_chunk(audio_chunk)
+                        try:
+                            await self.on_audio_chunk(audio_chunk)
+                        except Exception as exc:
+                            logger.warning("audio playback error: %s", exc)
                 if not self._is_interrupted:
                     await self._set_state("listening")
+                turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+                await self.metrics_tracker.record_turn(turn_metrics)
                 return
 
         # Step 1b: Check for pending memory confirmation
@@ -297,6 +342,8 @@ class VoicePipeline:
             context=self.context,
         )
         self.active_agent = selected_agent
+        turn_metrics.agent_name = selected_agent.name
+        turn_metrics.routing_reason = routing_reason
 
         await self._emit({
             "type": "active_agent",
@@ -309,14 +356,30 @@ class VoicePipeline:
             return
 
         # Step 3: Agent reasoning & response generation
+        llm_start_time = time.perf_counter()
+        agent_response = None
         try:
             agent_response = await selected_agent.handle(
                 user_input=transcript,
                 context=self.context,
                 llm=self.llm,
             )
+            turn_metrics.llm_latency_ms = (time.perf_counter() - llm_start_time) * 1000.0
             response_text = agent_response.content.strip()
+
+            # Record tool telemetry if tool was executed
+            if hasattr(agent_response, "metadata") and agent_response.metadata:
+                tool_called = agent_response.metadata.get("tool_called")
+                tool_result = agent_response.metadata.get("tool_result")
+                if tool_called:
+                    turn_metrics.tool_name = tool_called
+                    if isinstance(tool_result, dict):
+                        turn_metrics.tool_success = tool_result.get("success")
+                        turn_metrics.tool_latency_ms = tool_result.get("execution_time_ms")
         except Exception as exc:
+            turn_metrics.llm_latency_ms = (time.perf_counter() - llm_start_time) * 1000.0
+            turn_metrics.error_type = "llm_error"
+            turn_metrics.error_count += 1
             logger.exception("agent reasoning failure (%s)", exc)
             response_text = "I encountered an error while processing your request. Please try again."
             await self._emit({
@@ -395,14 +458,22 @@ class VoicePipeline:
 
         # Step 4: TTS synthesis & streaming playback
         await self._set_state("speaking")
+        tts_start_time = time.perf_counter()
         try:
             async for audio_chunk in self.tts.synthesize(response_text):
                 if self._is_interrupted:
                     logger.info("interrupted during TTS audio streaming")
                     break
                 if self.on_audio_chunk is not None:
-                    await self.on_audio_chunk(audio_chunk)
+                    try:
+                        await self.on_audio_chunk(audio_chunk)
+                    except Exception as exc:
+                        logger.warning("audio chunk playback error: %s", exc)
+            turn_metrics.tts_latency_ms = (time.perf_counter() - tts_start_time) * 1000.0
         except Exception as exc:
+            turn_metrics.tts_latency_ms = (time.perf_counter() - tts_start_time) * 1000.0
+            turn_metrics.error_type = "tts_error"
+            turn_metrics.error_count += 1
             logger.exception("TTS synthesis failure (%s)", exc)
             await self._emit({
                 "type": "error",
@@ -413,3 +484,7 @@ class VoicePipeline:
         # Final state
         if not self._is_interrupted:
             await self._set_state("listening")
+
+        # Record complete turn metrics
+        turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+        await self.metrics_tracker.record_turn(turn_metrics)

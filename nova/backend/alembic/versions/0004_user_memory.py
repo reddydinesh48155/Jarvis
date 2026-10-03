@@ -14,7 +14,7 @@ except ImportError:
     Vector = None
 
 revision = "0004"
-down_revision = "0003"
+down_revision = "0003_rag_documents"
 branch_labels = None
 depends_on = None
 

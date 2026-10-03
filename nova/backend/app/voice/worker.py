@@ -229,6 +229,7 @@ async def entrypoint(ctx: JobContext) -> None:
         on_event=publish_event,
         on_audio_chunk=play_audio_chunk,
         user_id=_livekit_identity_to_user_id(participant.identity),
+        session_id=ctx.room.name,
     )
 
     detector = SilenceDetector()
