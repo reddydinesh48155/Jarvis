@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     whisper_device: str = "cpu"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"
+    ollama_timeout_seconds: float = 90.0
     piper_voice: str = "en_US-lessac-medium"
     piper_binary_path: str = "piper"
     voice_sample_rate: int = 48000

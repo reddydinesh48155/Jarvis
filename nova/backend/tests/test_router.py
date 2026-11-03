@@ -34,7 +34,7 @@ def test_agent_registry_operations():
 
     assert "math_specialist" in registry
     assert registry.get("math_specialist") == custom_agent
-    assert len(registry.list_agents()) == 5
+    assert len(registry.list_agents()) == 6
 
 
 @pytest.mark.asyncio

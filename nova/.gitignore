@@ -14,3 +14,5 @@ build/
 storage/
 htmlcov/
 .coverage
+e2e/artifacts/
+.agents/

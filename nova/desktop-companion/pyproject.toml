@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nova-desktop-companion"
+version = "0.1.0"
+description = "NOVA desktop companion — executes allow-listed desktop actions on the local PC via LiveKit RPC."
+requires-python = ">=3.10"
+dependencies = [
+    "livekit>=1.0.0",
+    "livekit-api>=1.0.0",
+]
+
+[project.scripts]
+nova-companion = "companion.__main__:main"
+jarvis-companion = "companion.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

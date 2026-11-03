@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from app.agents.base import BaseAgent
+from app.agents.desktop import DesktopAgent
 from app.agents.specialized import (
     CodingAgent,
     MainAssistantAgent,
@@ -54,5 +55,6 @@ def create_default_registry() -> AgentRegistry:
     registry.register(ResearchAgent())
     registry.register(CodingAgent())
     registry.register(ProductivityAgent())
+    registry.register(DesktopAgent())
     return registry
 

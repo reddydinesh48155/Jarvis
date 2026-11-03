@@ -35,7 +35,18 @@ export interface ToolMetric {
   avg_execution_time_ms: number;
 }
 
+export interface DesktopActionMetric {
+  action: string;
+  calls: number;
+  success_count: number;
+  failure_count: number;
+  success_rate: number;
+  avg_latency_ms: number;
+}
+
 export interface ToolAnalyticsResponse {
   tools: ToolMetric[];
+  desktop_actions?: DesktopActionMetric[];
   total_tool_calls: number;
+  total_desktop_actions?: number;
 }

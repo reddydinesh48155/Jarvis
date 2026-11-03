@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_admin
@@ -55,9 +55,20 @@ class ToolMetricItem(BaseModel):
     avg_execution_time_ms: float
 
 
+class DesktopActionMetricItem(BaseModel):
+    action: str
+    calls: int
+    success_count: int
+    failure_count: int
+    success_rate: float
+    avg_latency_ms: float
+
+
 class ToolAnalyticsResponse(BaseModel):
     tools: list[ToolMetricItem]
+    desktop_actions: list[DesktopActionMetricItem] = Field(default_factory=list)
     total_tool_calls: int
+    total_desktop_actions: int = 0
 
 
 # ─── Endpoints ───────────────────────────────────────────────────────
@@ -99,7 +110,13 @@ async def get_tool_analytics(
 ) -> ToolAnalyticsResponse:
     """Return tool usage counts, success/failure rates, and execution durations (admin only)."""
     data = await metrics_tracker.get_tool_metrics(db=db)
+    desktop_actions = [
+        DesktopActionMetricItem(**da)
+        for da in data.get("desktop_actions", [])
+    ]
     return ToolAnalyticsResponse(
         tools=[ToolMetricItem(**t) for t in data["tools"]],
+        desktop_actions=desktop_actions,
         total_tool_calls=data["total_tool_calls"],
+        total_desktop_actions=data.get("total_desktop_actions", len(desktop_actions)),
     )

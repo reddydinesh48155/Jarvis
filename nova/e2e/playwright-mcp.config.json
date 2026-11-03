@@ -1,0 +1,24 @@
+{
+  "browser": {
+    "launchOptions": {
+      "headless": false,
+      "slowMo": 600,
+      "args": [
+        "--use-fake-ui-for-media-stream",
+        "--use-fake-device-for-media-stream",
+        "--use-file-for-fake-audio-capture=C:/Users/reddy/Downloads/jarvis/nova/e2e/audio/rag-question.wav%noloop"
+      ]
+    },
+    "contextOptions": {
+      "permissions": ["microphone"],
+      "viewport": {
+        "width": 1280,
+        "height": 720
+      },
+      "recordVideo": {
+        "dir": "C:/Users/reddy/Downloads/jarvis/nova/e2e/artifacts"
+      }
+    }
+  }
+}
+

@@ -266,6 +266,71 @@ export default function AnalyticsPage() {
                 )}
               </div>
             </div>
+
+            {/* Desktop Actions (JARVIS Mode) Breakdown */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-panel">
+              <div className="mb-4 flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-semibold text-ink">🖥️ Desktop Actions Telemetry (JARVIS Mode)</h2>
+                  <p className="text-xs text-slate-400">
+                    Execution counts, success rates, and round-trip dispatch latency across desktop action types
+                  </p>
+                </div>
+              </div>
+
+              {(!toolData?.desktop_actions || toolData.desktop_actions.length === 0) ? (
+                <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-sm text-slate-400">
+                  No desktop actions recorded yet. Invocations from the desktop companion or fast-path will appear here.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-slate-100 text-xs font-semibold uppercase text-slate-400">
+                      <tr>
+                        <th className="pb-2">Action Type</th>
+                        <th className="pb-2 text-right">Calls</th>
+                        <th className="pb-2 text-right">Success</th>
+                        <th className="pb-2 text-right">Failures</th>
+                        <th className="pb-2 text-right">Success Rate</th>
+                        <th className="pb-2 text-right">Avg Latency</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-50 text-slate-600">
+                      {toolData.desktop_actions.map((act) => {
+                        const ratePct = (act.success_rate * 100).toFixed(0);
+                        const isHigh = act.success_rate >= 0.9;
+                        return (
+                          <tr key={act.action} className="hover:bg-slate-50/50">
+                            <td className="py-2.5 font-mono text-xs font-medium text-ink">
+                              {act.action}
+                            </td>
+                            <td className="py-2.5 text-right font-mono text-xs">{act.calls}</td>
+                            <td className="py-2.5 text-right font-mono text-xs text-emerald-600">
+                              {act.success_count}
+                            </td>
+                            <td className="py-2.5 text-right font-mono text-xs text-amber-600">
+                              {act.failure_count}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <span
+                                className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${
+                                  isHigh ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"
+                                }`}
+                              >
+                                {ratePct}%
+                              </span>
+                            </td>
+                            <td className="py-2.5 text-right font-mono text-xs text-slate-500">
+                              {act.avg_latency_ms.toFixed(1)} ms
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

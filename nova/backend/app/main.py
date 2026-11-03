@@ -5,6 +5,7 @@ from app.api.admin import router as admin_router
 from app.api.analytics import router as analytics_router
 from app.api.auth import router as auth_router
 from app.api.documents import router as documents_router
+from app.api.desktop import router as desktop_router
 from app.api.memory import router as memory_router
 from app.api.voice import router as voice_router
 from app.core.config import settings
@@ -34,6 +35,7 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(analytics_router)
 app.include_router(documents_router)
+app.include_router(desktop_router)
 app.include_router(memory_router)
 app.include_router(voice_router)
 

@@ -9,6 +9,11 @@ from app.tools.base import BaseTool, PermissionLevel
 from app.tools.builtin.create_report import CreateReportTool
 from app.tools.builtin.document_reader import DocumentReaderTool
 from app.tools.builtin.file_search import FileSearchTool
+from app.tools.builtin.desktop_tools import (
+    OpenApplicationTool,
+    OpenWebsiteTool,
+    SearchWebTool,
+)
 from app.tools.builtin.rag_search import RAGSearchTool
 from app.tools.builtin.web_search import WebSearchTool
 
@@ -74,6 +79,10 @@ def create_default_tool_registry() -> ToolRegistry:
     registry.register(DocumentReaderTool())
     registry.register(CreateReportTool())
     registry.register(RAGSearchTool())
+    # Desktop tools (JARVIS mode — Part 11)
+    registry.register(OpenApplicationTool())
+    registry.register(OpenWebsiteTool())
+    registry.register(SearchWebTool())
     return registry
 
 

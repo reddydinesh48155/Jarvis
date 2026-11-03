@@ -6,6 +6,7 @@ import { ConnectionState, Room, RoomEvent, Track } from "livekit-client";
 
 import { useAuth } from "@/hooks/use-auth";
 import { getVoiceToken } from "@/lib/api";
+import type { CompanionPresence, DesktopAction } from "@/types/desktop";
 
 type VoiceStatus = "connecting" | "connected" | "disconnected";
 type AgentLifecycleState = "listening" | "thinking" | "speaking";
@@ -88,12 +89,50 @@ export function VoiceWorkspace() {
     outcome: "confirmed" | "declined" | "timed_out";
   } | null>(null);
 
+  // JARVIS Mode Companion & Desktop Action States
+  const [companionPresence, setCompanionPresence] = useState<CompanionPresence>({
+    online: false,
+    lastSeen: null,
+  });
+  const [desktopActions, setDesktopActions] = useState<DesktopAction[]>([]);
+  const [wakeWordNotice, setWakeWordNotice] = useState<{
+    wakeWord: string;
+    transcript: string;
+  } | null>(null);
+
   const [isMicEnabled, setIsMicEnabled] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [canPlayAudio, setCanPlayAudio] = useState(true);
   const [lastAcknowledgement, setLastAcknowledgement] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [typedInput, setTypedInput] = useState("");
+  const [isSendingTyped, setIsSendingTyped] = useState(false);
+
+  const sendTypedText = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || !roomRef.current || status !== "connected") {
+        return;
+      }
+      try {
+        setIsSendingTyped(true);
+        setUserTranscript(trimmed);
+        const payload = JSON.stringify({ type: "user_chat", text: trimmed });
+        const encoded = new TextEncoder().encode(payload);
+        await roomRef.current.localParticipant.publishData(encoded as any, {
+          reliable: true,
+          topic: EVENT_TOPIC,
+        });
+        setTypedInput("");
+      } catch (err) {
+        console.error("Failed to send typed message:", err);
+      } finally {
+        setIsSendingTyped(false);
+      }
+    },
+    [status],
+  );
 
   const roomRef = useRef<Room | null>(null);
   const connectRoomRef = useRef<() => Promise<void>>(async () => undefined);
@@ -175,7 +214,49 @@ export function VoiceWorkspace() {
       setIsUserSpeaking(speakers.some((participant) => participant.identity === localIdentity));
       setIsAgentSpeaking(speakers.some((participant) => participant.isAgent));
     });
+    const updateCompanionPresence = (participant: any, isLeaving = false) => {
+      const isCompanion =
+        participant.identity?.startsWith("companion:") ||
+        participant.attributes?.role === "desktop-companion";
+      if (!isCompanion) return;
+
+      if (isLeaving) {
+        setCompanionPresence((prev) => ({
+          ...prev,
+          online: false,
+          lastSeen: new Date(),
+        }));
+      } else {
+        setCompanionPresence({
+          online: true,
+          version: participant.attributes?.version || "0.1.0",
+          os: participant.attributes?.os || "Windows",
+          lastSeen: new Date(),
+        });
+      }
+    };
+
+    room.on(RoomEvent.ParticipantConnected, (participant) => {
+      updateCompanionPresence(participant, false);
+    });
+
+    room.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      updateCompanionPresence(participant, true);
+    });
+
     room.on(RoomEvent.ParticipantAttributesChanged, (attributes, participant) => {
+      const isCompanion =
+        participant.identity?.startsWith("companion:") ||
+        attributes.role === "desktop-companion";
+      if (isCompanion) {
+        setCompanionPresence((prev) => ({
+          online: true,
+          version: attributes.version || prev.version || "0.1.0",
+          os: attributes.os || prev.os || "Windows",
+          lastSeen: new Date(),
+        }));
+      }
+
       if (participant.isAgent) {
         const stateAttr = attributes["lk.agent.state"] as AgentLifecycleState | undefined;
         if (stateAttr) {
@@ -314,6 +395,34 @@ export function VoiceWorkspace() {
               outcome: data.outcome,
             });
             setTimeout(() => setConfirmationResult(null), 4000);
+          } else if (data.type === "desktop_action") {
+            setDesktopActions((prev) => {
+              const existingIdx = prev.findIndex((a) => a.id === data.id);
+              const updated: DesktopAction = {
+                id: data.id,
+                tool_name: data.action || "desktop_action",
+                action: data.action,
+                target: data.target,
+                input_params: { url: data.url, target: data.target },
+                success: data.state === "opened",
+                status: data.state,
+                error: data.error,
+                execution_time_ms: data.execution_time_ms,
+                created_at: new Date().toISOString(),
+              };
+              if (existingIdx >= 0) {
+                const next = [...prev];
+                next[existingIdx] = updated;
+                return next;
+              }
+              return [updated, ...prev.slice(0, 9)];
+            });
+          } else if (data.type === "wake_word_ignored") {
+            setWakeWordNotice({
+              wakeWord: data.wake_word,
+              transcript: data.transcript,
+            });
+            setTimeout(() => setWakeWordNotice(null), 4000);
           } else if (data.type === "error") {
             setError(data.message || "An error occurred during voice processing.");
           }
@@ -339,6 +448,22 @@ export function VoiceWorkspace() {
     try {
       const voiceSession = await getVoiceToken(accessToken);
       await room.connect(voiceSession.server_url, voiceSession.participant_token);
+
+      // Check existing participants for companion presence
+      for (const p of Array.from(room.remoteParticipants.values())) {
+        const isComp =
+          p.identity?.startsWith("companion:") ||
+          p.attributes?.role === "desktop-companion";
+        if (isComp) {
+          setCompanionPresence({
+            online: true,
+            version: p.attributes?.version || "0.1.0",
+            os: p.attributes?.os || "Windows",
+            lastSeen: new Date(),
+          });
+          break;
+        }
+      }
       await room.localParticipant.setMicrophoneEnabled(true);
       setIsMicEnabled(room.localParticipant.isMicrophoneEnabled);
       setCanPlayAudio(room.canPlaybackAudio);
@@ -471,7 +596,33 @@ export function VoiceWorkspace() {
             <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-ink font-bold text-white">N</span>
             <span className="font-semibold tracking-tight text-ink">NOVA</span>
           </Link>
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3">
+            {/* Companion Presence Badge (Task 1) */}
+            <div
+              className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all ${
+                companionPresence.online
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 shadow-sm"
+                  : "border-slate-200 bg-slate-50 text-slate-500"
+              }`}
+              title={
+                companionPresence.online
+                  ? `NOVA Desktop Companion v${companionPresence.version || "0.1.0"} (${companionPresence.os || "Windows"}) is connected via LiveKit RPC.`
+                  : companionPresence.lastSeen
+                  ? `Companion offline. Last seen ${new Date(companionPresence.lastSeen).toLocaleTimeString()}.`
+                  : "Desktop companion is offline. Start the companion on your PC to enable desktop actions."
+              }
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  companionPresence.online ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                }`}
+              />
+              <span>{companionPresence.online ? "Companion Online" : "Companion Offline"}</span>
+              {companionPresence.online && companionPresence.os && (
+                <span className="text-[10px] font-normal text-emerald-600">({companionPresence.os})</span>
+              )}
+            </div>
+
             {/* Active Agent Badge */}
             <div className={`flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-semibold ${badgeStyle.border} ${badgeStyle.bg} ${badgeStyle.text}`}>
               <span>{badgeStyle.icon}</span>
@@ -658,6 +809,22 @@ export function VoiceWorkspace() {
                     <p className="mt-3 text-xs text-amber-600 italic">
                       Say &quot;yes&quot; or &quot;no&quot; to respond by voice, or use the buttons below.
                     </p>
+                    <div className="mt-3 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void sendTypedText("yes")}
+                        className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500"
+                      >
+                        ✓ Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void sendTypedText("no")}
+                        className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-red-500"
+                      >
+                        ✕ Deny
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -693,6 +860,161 @@ export function VoiceWorkspace() {
                 </div>
               </div>
             )}
+
+            {/* Wake Word Ignored Hint (Task 5) */}
+            {wakeWordNotice && (
+              <div className="mt-4 w-full max-w-xl rounded-2xl border border-amber-300 bg-amber-50/90 p-4 text-left shadow-sm transition-all duration-300 flex items-start justify-between">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 uppercase tracking-wider">
+                    <span>👂</span>
+                    <span>Wake Word Required</span>
+                  </div>
+                  <p className="mt-1 text-xs text-amber-800">
+                    Spoken turn ignored because it did not start with &quot;{wakeWordNotice.wakeWord}&quot;.
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-700 italic">
+                    Say &quot;{wakeWordNotice.wakeWord} {wakeWordNotice.transcript}&quot; or adjust wake-word in Settings.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWakeWordNotice(null)}
+                  className="rounded-lg p-1 text-xs font-semibold text-amber-700 hover:bg-amber-100"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Desktop Action Cards (Task 2 & 3) */}
+            {desktopActions.length > 0 && (
+              <div className="mt-5 w-full max-w-xl space-y-3">
+                {desktopActions.slice(0, 3).map((action) => {
+                  const isOffline = action.status === "companion_offline";
+                  const isAwaiting = action.status === "awaiting_confirmation";
+                  const isOpened = action.status === "opened";
+                  const isDenied = action.status === "denied";
+                  const isFailed = action.status === "failed";
+
+                  return (
+                    <div
+                      key={action.id}
+                      className={`rounded-2xl border p-4 text-left transition-all duration-300 shadow-sm ${
+                        isOpened
+                          ? "border-emerald-200 bg-emerald-50/80 text-emerald-950"
+                          : isAwaiting
+                          ? "border-amber-300 bg-amber-50/90 text-amber-950 ring-2 ring-amber-200"
+                          : isOffline
+                          ? "border-orange-200 bg-orange-50/80 text-orange-950"
+                          : isDenied || isFailed
+                          ? "border-rose-200 bg-rose-50/80 text-rose-950"
+                          : "border-indigo-200 bg-indigo-50/80 text-indigo-950"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <span className="text-base">
+                            {isOpened
+                              ? "💻"
+                              : isAwaiting
+                              ? "⚠️"
+                              : isOffline
+                              ? "🔌"
+                              : isDenied
+                              ? "🚫"
+                              : isFailed
+                              ? "❌"
+                              : "⏳"}
+                          </span>
+                          <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                            JARVIS Action
+                          </span>
+                        </div>
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider ${
+                            isOpened
+                              ? "bg-emerald-100 text-emerald-800"
+                              : isAwaiting
+                              ? "bg-amber-100 text-amber-800 animate-pulse"
+                              : isOffline
+                              ? "bg-orange-100 text-orange-800"
+                              : isDenied
+                              ? "bg-rose-100 text-rose-800"
+                              : isFailed
+                              ? "bg-red-100 text-red-800"
+                              : "bg-indigo-100 text-indigo-800"
+                          }`}
+                        >
+                          {action.status.replace("_", " ")}
+                        </span>
+                      </div>
+
+                      <p className="mt-2 text-sm font-semibold text-slate-900">
+                        {action.label || `${action.action}: ${action.target}`}
+                      </p>
+
+                      {action.error && (
+                        <p className="mt-1 text-xs text-rose-700">{action.error}</p>
+                      )}
+
+                      {/* Offline Browser Fallback Card (Task 3) */}
+                      {isOffline && (
+                        <div className="mt-3 rounded-xl border border-orange-200 bg-white p-3 text-xs">
+                          {action.input_params?.url ? (
+                            <div>
+                              <p className="text-slate-600 mb-2">
+                                Desktop companion is offline. You can open the allow-listed site directly in your browser:
+                              </p>
+                              <a
+                                href={String(action.input_params.url)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                              >
+                                <span>Open {action.target || "Site"}</span>
+                                <span>↗</span>
+                              </a>
+                            </div>
+                          ) : (
+                            <div>
+                              <p className="text-slate-600">
+                                Local companion required to launch desktop applications ({action.target}).
+                              </p>
+                              <Link
+                                href="/settings#desktop-companion"
+                                className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                              >
+                                View Companion Setup Instructions →
+                              </Link>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Awaiting Approval Controls */}
+                      {isAwaiting && (
+                        <div className="mt-3 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void sendTypedText("yes")}
+                            className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+                          >
+                            ✓ Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void sendTypedText("no")}
+                            className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                          >
+                            ✕ Deny
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Live Transcripts */}
@@ -726,6 +1048,60 @@ export function VoiceWorkspace() {
               </p>
             </div>
           </div>
+
+          {/* Quick Desktop Command Chips (Task 3) */}
+          <div className="mt-6 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 mr-1">Quick:</span>
+            {[
+              { label: "Open Notepad", cmd: "open notepad" },
+              { label: "Open VS Code", cmd: "open vs code" },
+              { label: "Open YouTube", cmd: "open youtube" },
+              { label: "Search Google", cmd: "search google for LiveKit agents" },
+              { label: "Open Calculator", cmd: "open calculator" },
+            ].map((chip) => (
+              <button
+                key={chip.cmd}
+                type="button"
+                onClick={() => void sendTypedText(chip.cmd)}
+                disabled={status !== "connected" || isSendingTyped}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                aria-label={`Execute: ${chip.label}`}
+              >
+                <span>⚡</span>
+                <span>{chip.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Typed Input Box (Text Fallback & Accessibility) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendTypedText(typedInput);
+            }}
+            className="mt-6 flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-100"
+          >
+            <input
+              type="text"
+              value={typedInput}
+              onChange={(e) => setTypedInput(e.target.value)}
+              placeholder={
+                status === "connected"
+                  ? "Type your message or response (e.g. 'yes' / 'no')..."
+                  : "Connect to NOVA voice workspace to send messages..."
+              }
+              disabled={status !== "connected" || isSendingTyped}
+              className="flex-1 bg-transparent px-3 py-1.5 text-sm text-slate-800 placeholder-slate-400 focus:outline-none disabled:text-slate-400"
+            />
+            <button
+              type="submit"
+              disabled={status !== "connected" || !typedInput.trim() || isSendingTyped}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed"
+            >
+              <span>Send</span>
+              <span>↵</span>
+            </button>
+          </form>
           <div ref={audioContainerRef} className="sr-only" aria-live="polite" />
         </section>
       </div>

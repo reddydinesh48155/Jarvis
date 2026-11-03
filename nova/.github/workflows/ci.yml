@@ -54,6 +54,31 @@ jobs:
         run: npm ci
       - name: TypeScript type check
         run: npx tsc --noEmit
+      - name: Build frontend
+        run: npm run build
+
+  # ── Desktop Companion Tests ─────────────────────────────────────────
+  companion-tests:
+    name: Companion Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: nova/desktop-companion
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest pytest-asyncio
+      - name: Run companion test suite (mocked launch)
+        run: python -m pytest -v tests/
 
   # ── Backend Tests ───────────────────────────────────────────────────
   backend-tests:
@@ -79,7 +104,7 @@ jobs:
   security-scan:
     name: Security Scan
     runs-on: ubuntu-latest
-    needs: [backend-tests, frontend-lint]
+    needs: [backend-tests, frontend-lint, companion-tests]
     steps:
       - uses: actions/checkout@v4
 
@@ -115,7 +140,7 @@ jobs:
   docker-build:
     name: Docker Image Build
     runs-on: ubuntu-latest
-    needs: [backend-tests, frontend-lint]
+    needs: [backend-tests, frontend-lint, companion-tests]
     steps:
       - uses: actions/checkout@v4
 

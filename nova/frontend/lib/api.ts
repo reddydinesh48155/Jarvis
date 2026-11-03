@@ -8,8 +8,14 @@ import type {
   AgentAnalyticsResponse,
   ToolAnalyticsResponse,
 } from "@/types/analytics";
+import type {
+  DesktopSettings,
+  UpdateDesktopSettings,
+  DesktopAllowlist,
+  DesktopActionsListResponse,
+} from "@/types/desktop";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const API_URL = "/api/proxy";
 
 export class ApiError extends Error {
   constructor(
@@ -167,6 +173,42 @@ export function getAgentAnalytics(accessToken: string): Promise<AgentAnalyticsRe
 
 export function getToolAnalytics(accessToken: string): Promise<ToolAnalyticsResponse> {
   return request<ToolAnalyticsResponse>("/analytics/tools", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export function getDesktopSettings(accessToken: string): Promise<DesktopSettings> {
+  return request<DesktopSettings>("/desktop/settings", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export function updateDesktopSettings(
+  accessToken: string,
+  settings: UpdateDesktopSettings,
+): Promise<DesktopSettings> {
+  return request<DesktopSettings>("/desktop/settings", {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify(settings),
+  });
+}
+
+export function getDesktopAllowlist(accessToken: string): Promise<DesktopAllowlist> {
+  return request<DesktopAllowlist>("/desktop/allowlist", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+}
+
+export function getDesktopActions(
+  accessToken: string,
+  params?: { limit?: number; offset?: number },
+): Promise<DesktopActionsListResponse> {
+  const query = new URLSearchParams();
+  if (params?.limit) query.set("limit", String(params.limit));
+  if (params?.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return request<DesktopActionsListResponse>(`/desktop/actions${qs ? `?${qs}` : ""}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 }

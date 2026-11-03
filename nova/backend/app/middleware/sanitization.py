@@ -64,3 +64,14 @@ def sanitize_rag_context(raw: str) -> str:
         "--- END RETRIEVED DOCUMENT CONTENT ---"
     )
 
+
+def sanitize_user_input(raw: str, max_length: int = 1000) -> str:
+    """Sanitize and length-limit user input (spoken or typed).
+
+    Enforces max character limit and strips prompt injection patterns.
+    """
+    if not raw:
+        return ""
+    trimmed = raw[:max_length].strip()
+    return sanitize_tool_output(trimmed)
+

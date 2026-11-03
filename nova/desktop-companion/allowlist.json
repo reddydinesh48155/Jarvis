@@ -1,0 +1,30 @@
+{
+  "applications": {
+    "notepad": {
+      "display_name": "Notepad",
+      "aliases": ["notepad", "note pad", "text editor"],
+      "command": "notepad"
+    },
+    "vscode": {
+      "display_name": "VS Code",
+      "aliases": ["vscode", "vs code", "visual studio code", "code"],
+      "command": "code"
+    },
+    "calculator": {
+      "display_name": "Calculator",
+      "aliases": ["calculator", "calc"],
+      "command": "calc"
+    }
+  },
+  "sites": {
+    "youtube.com": {
+      "display_name": "YouTube",
+      "aliases": ["youtube", "utube", "you tube"]
+    },
+    "google.com": {
+      "display_name": "Google",
+      "aliases": ["google"]
+    }
+  }
+}
+

@@ -14,6 +14,10 @@ from app.agents.registry import create_default_registry
 from app.agents.router import AgentRouter
 from app.core.config import settings
 from app.core.logging import set_log_context
+from app.desktop.fast_path import FastPathCommand, parse_fast_path
+from app.desktop.rate_limiter import desktop_rate_limiter
+from app.desktop.service import get_user_desktop_settings, process_wake_word
+from app.middleware.sanitization import sanitize_user_input
 from app.memory.service import MemoryService
 from app.services.metrics import MetricsTracker, TurnMetricsData, metrics_tracker as default_metrics_tracker
 from app.tools.audit import audit_logger
@@ -120,6 +124,52 @@ class VoicePipeline:
         finally:
             self._current_turn_task = None
 
+    async def process_text_turn(self, raw_text: str) -> None:
+        """Process a typed input turn (skipping STT) through the full multi-agent pipeline."""
+        set_log_context(session_id=self.session_id, conversation_id=self.session_id)
+        self.interrupt()
+        self._is_interrupted = False
+
+        self._current_turn_task = asyncio.create_task(
+            self._run_text_turn(raw_text)
+        )
+        try:
+            await self._current_turn_task
+        except asyncio.CancelledError:
+            logger.info("text turn was canceled due to interruption")
+            await self._set_state("listening")
+        finally:
+            self._current_turn_task = None
+
+    async def _run_text_turn(self, raw_text: str) -> None:
+        turn_start_time = time.perf_counter()
+        transcript = sanitize_user_input(raw_text)
+        if not transcript:
+            logger.debug("empty text after sanitization")
+            await self._set_state("listening")
+            return
+
+        turn_metrics = TurnMetricsData(
+            session_id=self.session_id,
+            conversation_id=self.session_id,
+            user_id=self.context.user_id,
+            turn_index=self._turn_counter,
+            agent_name=self.active_agent.name,
+            stt_latency_ms=0.0,
+        )
+        self._turn_counter += 1
+
+        await self._set_state("thinking")
+        await self._emit({
+            "type": "user_transcript",
+            "text": transcript,
+            "is_final": True,
+        })
+        if self._is_interrupted:
+            return
+
+        await self._execute_turn(transcript, turn_metrics, turn_start_time)
+
     async def _run_turn(self, audio_data: bytes, sample_rate: int) -> None:
         turn_start_time = time.perf_counter()
         turn_metrics = TurnMetricsData(
@@ -136,8 +186,8 @@ class VoicePipeline:
 
         stt_start_time = time.perf_counter()
         try:
-            transcript = await self.stt.transcribe(audio_data, sample_rate=sample_rate)
-            transcript = transcript.strip()
+            raw_transcript = await self.stt.transcribe(audio_data, sample_rate=sample_rate)
+            transcript = sanitize_user_input(raw_transcript)
             turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
         except Exception as exc:
             turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
@@ -160,6 +210,42 @@ class VoicePipeline:
             await self._set_state("listening")
             return
 
+        # Step 1b: Wake-word check (optional, spoken turns only)
+        user_settings = await get_user_desktop_settings(self.context.user_id)
+        if user_settings.get("wake_word_enabled", False):
+            wake_word = user_settings.get("wake_word", "jarvis")
+            detected, cleaned_transcript = process_wake_word(transcript, wake_word)
+            if not detected:
+                logger.info(
+                    "wake-word '%s' not detected in spoken turn: %s; ignoring turn",
+                    wake_word,
+                    transcript[:50],
+                )
+                await self._emit({
+                    "type": "wake_word_ignored",
+                    "wake_word": wake_word,
+                    "transcript": transcript,
+                })
+                await self._set_state("listening")
+                return
+
+            transcript = cleaned_transcript
+            if not transcript:
+                acknowledgement = "Yes, I'm listening."
+                await self._emit({
+                    "type": "agent_transcript",
+                    "text": acknowledgement,
+                    "is_final": True,
+                })
+                await self._set_state("speaking")
+                async for chunk in self.tts.synthesize(acknowledgement):
+                    if self._is_interrupted:
+                        break
+                    if self.on_audio_chunk is not None:
+                        await self.on_audio_chunk(chunk)
+                await self._set_state("listening")
+                return
+
         # Emit user transcript
         await self._emit({
             "type": "user_transcript",
@@ -169,6 +255,267 @@ class VoicePipeline:
 
         if self._is_interrupted:
             return
+
+        await self._execute_turn(transcript, turn_metrics, turn_start_time)
+
+    async def _handle_fast_path(
+        self,
+        commands: list[FastPathCommand],
+        turn_metrics: TurnMetricsData,
+        turn_start_time: float,
+    ) -> None:
+        """Execute fast-path desktop commands sequentially and reply without the LLM."""
+        replies: list[str] = []
+        bridge = self.context.metadata.get("desktop_bridge")
+
+        # Server-side enforcement: check if desktop actions are enabled for this user
+        user_settings = await get_user_desktop_settings(self.context.user_id)
+        if not user_settings.get("desktop_actions_enabled", True):
+            for cmd in commands:
+                action_id = str(uuid4())
+                label = cmd.reply.removesuffix(".")
+                target = cmd.params.get("app") or cmd.params.get("url") or cmd.params.get("site") or cmd.params.get("query") or ""
+                await self._emit({
+                    "type": "desktop_action",
+                    "id": action_id,
+                    "state": "requested",
+                    "label": label,
+                    "action": cmd.action,
+                    "target": target,
+                    "url": cmd.params.get("url"),
+                })
+                await self._emit({
+                    "type": "desktop_action",
+                    "id": action_id,
+                    "state": "denied",
+                    "label": label,
+                    "action": cmd.action,
+                    "target": target,
+                    "url": cmd.params.get("url"),
+                    "error": "Desktop actions are disabled in your settings.",
+                })
+                await audit_logger.log_tool_call(
+                    tool_name=f"fast_path:{cmd.action}",
+                    user_id=self.context.user_id,
+                    input_params=cmd.params,
+                    output_result=None,
+                    success=False,
+                    error_message="Desktop actions disabled in user settings",
+                    permission_level="LOW",
+                )
+            refusal = "Desktop actions are currently disabled in your settings."
+            await self._emit({
+                "type": "agent_transcript",
+                "text": refusal,
+                "agent_name": "desktop",
+                "agent_display_name": "JARVIS Desktop",
+                "is_final": True,
+            })
+            self.context.conversation_history.append(
+                ChatMessage(role="user", content=" ".join(c.reply for c in commands))
+            )
+            self.context.conversation_history.append(
+                ChatMessage(role="assistant", content=refusal)
+            )
+            await self._set_state("speaking")
+            async for chunk in self.tts.synthesize(refusal):
+                if self._is_interrupted:
+                    break
+                if self.on_audio_chunk is not None:
+                    await self.on_audio_chunk(chunk)
+            await self._set_state("listening")
+            return
+
+        total_tool_time_ms = 0.0
+        fast_path_all_ok = True
+
+        for cmd in commands:
+            action_id = str(uuid4())
+            label = cmd.reply.removesuffix(".")
+            target_url = cmd.params.get("url")
+            target = cmd.params.get("app") or cmd.params.get("url") or cmd.params.get("site") or cmd.params.get("query") or ""
+
+            # Emit initial "requested" state
+            await self._emit({
+                "type": "desktop_action",
+                "id": action_id,
+                "state": "requested",
+                "label": label,
+                "action": cmd.action,
+                "target": target,
+                "url": target_url,
+            })
+
+            # Rate limit check
+            user_id = self.context.user_id or "anonymous"
+            if not desktop_rate_limiter.allow(user_id):
+                fast_path_all_ok = False
+                await self._emit({
+                    "type": "desktop_action",
+                    "id": action_id,
+                    "state": "failed",
+                    "label": label,
+                    "action": cmd.action,
+                    "target": target,
+                    "url": target_url,
+                    "error": "Rate limit reached — please wait a moment.",
+                })
+                await audit_logger.log_tool_call(
+                    tool_name=f"fast_path:{cmd.action}",
+                    user_id=self.context.user_id,
+                    input_params=cmd.params,
+                    output_result=None,
+                    success=False,
+                    error_message="Rate limit reached",
+                    permission_level="LOW",
+                )
+                replies.append("Rate limit reached — please wait a moment.")
+                break
+
+            if bridge is not None:
+                cmd_start = time.perf_counter()
+                result = await bridge.execute(cmd.action, cmd.params)
+                cmd_time_ms = (time.perf_counter() - cmd_start) * 1000.0
+                total_tool_time_ms += cmd_time_ms
+
+                if result.ok:
+                    replies.append(cmd.reply)
+                    await self._emit({
+                        "type": "desktop_action",
+                        "id": action_id,
+                        "state": "opened",
+                        "label": label,
+                        "action": cmd.action,
+                        "target": target,
+                        "url": target_url,
+                    })
+                elif result.code == "companion_offline":
+                    fast_path_all_ok = False
+                    replies.append(result.message)
+                    await self._emit({
+                        "type": "desktop_action",
+                        "id": action_id,
+                        "state": "companion_offline",
+                        "label": label,
+                        "action": cmd.action,
+                        "target": target,
+                        "url": target_url,
+                        "error": result.message,
+                    })
+                else:
+                    fast_path_all_ok = False
+                    replies.append(result.message)
+                    await self._emit({
+                        "type": "desktop_action",
+                        "id": action_id,
+                        "state": "failed",
+                        "label": label,
+                        "action": cmd.action,
+                        "target": target,
+                        "url": target_url,
+                        "error": result.message,
+                    })
+
+                # Audit log the attempt
+                await audit_logger.log_tool_call(
+                    tool_name=f"fast_path:{cmd.action}",
+                    user_id=self.context.user_id,
+                    input_params=cmd.params,
+                    output_result={"message": result.message},
+                    success=result.ok,
+                    error_message=result.message if not result.ok else None,
+                    permission_level="LOW",
+                    execution_time_ms=cmd_time_ms,
+                )
+            else:
+                fast_path_all_ok = False
+                offline_msg = f"{cmd.reply} (Desktop companion is offline.)"
+                replies.append(offline_msg)
+                await self._emit({
+                    "type": "desktop_action",
+                    "id": action_id,
+                    "state": "companion_offline",
+                    "label": label,
+                    "action": cmd.action,
+                    "target": target,
+                    "url": target_url,
+                    "error": "Desktop companion is offline.",
+                })
+                await audit_logger.log_tool_call(
+                    tool_name=f"fast_path:{cmd.action}",
+                    user_id=self.context.user_id,
+                    input_params=cmd.params,
+                    output_result=None,
+                    success=False,
+                    error_message="Desktop companion is offline",
+                    permission_level="LOW",
+                )
+
+        if commands:
+            turn_metrics.tool_name = f"fast_path:{commands[0].action}"
+            turn_metrics.tool_success = fast_path_all_ok
+            turn_metrics.tool_latency_ms = total_tool_time_ms
+
+        response_text = " ".join(replies)
+
+        # Emit transcript and state
+        await self._emit({
+            "type": "agent_transcript",
+            "text": response_text,
+            "agent_name": "desktop",
+            "agent_display_name": "JARVIS Desktop",
+            "is_final": True,
+        })
+        self.context.conversation_history.append(
+            ChatMessage(role="user", content=" ".join(c.reply for c in commands))
+        )
+        self.context.conversation_history.append(
+            ChatMessage(role="assistant", content=response_text)
+        )
+        if len(self.context.conversation_history) > 20:
+            self.context.conversation_history = self.context.conversation_history[-20:]
+
+        if self._is_interrupted:
+            return
+
+        # TTS
+        await self._set_state("speaking")
+        try:
+            async for audio_chunk in self.tts.synthesize(response_text):
+                if self._is_interrupted:
+                    break
+                if self.on_audio_chunk is not None:
+                    try:
+                        await self.on_audio_chunk(audio_chunk)
+                    except Exception as exc:
+                        logger.warning("audio chunk playback error: %s", exc)
+        except Exception as exc:
+            logger.exception("TTS failure in fast-path: %s", exc)
+
+        if not self._is_interrupted:
+            await self._set_state("listening")
+
+        turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+        turn_metrics.agent_name = "desktop"
+        await self.metrics_tracker.record_turn(turn_metrics)
+
+    async def _execute_turn(
+        self,
+        transcript: str,
+        turn_metrics: TurnMetricsData,
+        turn_start_time: float,
+    ) -> None:
+
+        # ── Step 0: Fast-path for deterministic desktop commands (JARVIS mode) ──
+        # Runs BEFORE the router so simple "open notepad" commands are instant
+        # and never touch the LLM. Only processes direct user input (the
+        # transcript field); documents, tool output, and RAG context can never
+        # trigger this path.
+        if self._pending_tool_confirmation is None and self._pending_memory_content is None:
+            fast_commands = parse_fast_path(transcript)
+            if fast_commands is not None:
+                await self._handle_fast_path(fast_commands, turn_metrics, turn_start_time)
+                return
 
         # Step 1a: Check for pending tool confirmation (HITL — Part 8)
         if self._pending_tool_confirmation is not None:

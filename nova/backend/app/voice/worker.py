@@ -22,6 +22,7 @@ from livekit.agents import AgentServer, AutoSubscribe, JobContext, cli
 from app.agents.registry import create_default_registry
 from app.agents.router import AgentRouter
 from app.core.config import settings
+from app.desktop.bridge import DesktopBridge
 from app.voice.pipeline import VoicePipeline
 from app.voice.providers.base import LLMProvider, STTProvider, TTSProvider
 from app.voice.providers.mock import MockLLM, MockSTT, MockTTS
@@ -153,7 +154,9 @@ async def entrypoint(ctx: JobContext) -> None:
     logger.info("connecting NOVA voice worker to room %s", ctx.room.name)
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
 
-    participant = await ctx.wait_for_participant()
+    # Wait specifically for the human user participant, ignoring the companion
+    user_identity = ctx.room.name if ctx.room.name.startswith("nova-user-") else None
+    participant = await ctx.wait_for_participant(identity=user_identity)
     stream = rtc.AudioStream.from_participant(
         participant=participant,
         track_source=rtc.TrackSource.SOURCE_MICROPHONE,
@@ -232,6 +235,24 @@ async def entrypoint(ctx: JobContext) -> None:
         session_id=ctx.room.name,
     )
 
+    # Inject DesktopBridge so fast-path and desktop tools can reach the companion.
+    user_id_str = _livekit_identity_to_user_id(participant.identity)
+    if user_id_str:
+        bridge = DesktopBridge(room=ctx.room, user_id=user_id_str)
+        pipeline.context.metadata["desktop_bridge"] = bridge
+
+    @ctx.room.on("data_received")
+    def on_data_received(data_packet: rtc.DataPacket) -> None:
+        try:
+            raw_text = data_packet.data.decode("utf-8")
+            payload = json.loads(raw_text)
+            if payload.get("type") == "user_chat" and payload.get("text"):
+                text = str(payload["text"])
+                logger.info("received typed input via data channel: %s", text[:60])
+                asyncio.create_task(pipeline.process_text_turn(text))
+        except Exception:
+            logger.warning("failed to process incoming room data packet")
+
     detector = SilenceDetector()
     pipeline_task: asyncio.Task[None] | None = None
 
@@ -239,8 +260,8 @@ async def entrypoint(ctx: JobContext) -> None:
         async for audio_event in stream:
             speaking_now, completed_frames = detector.observe(audio_event.frame)
 
-            # User Interruption: if user begins speaking while agent is generating or speaking, interrupt!
-            if speaking_now and pipeline_task is not None and not pipeline_task.done():
+            # User Interruption: if user begins speaking while agent is actively speaking, interrupt!
+            if speaking_now and pipeline_task is not None and not pipeline_task.done() and getattr(pipeline, "state", None) == "speaking":
                 logger.info("user started speaking; interrupting agent")
                 pipeline.interrupt()
                 try:

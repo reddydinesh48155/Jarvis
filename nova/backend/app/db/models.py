@@ -38,6 +38,15 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(20), default="user", nullable=False)
+    desktop_actions_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=func.true(), nullable=False
+    )
+    wake_word_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=func.false(), nullable=False
+    )
+    wake_word: Mapped[str] = mapped_column(
+        String(50), default="jarvis", server_default="jarvis", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

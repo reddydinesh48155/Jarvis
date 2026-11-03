@@ -55,6 +55,82 @@ human-in-the-loop safety, and production observability.
 | 8 | Security & HITL | Rate limiting, RBAC, audit logging, confirmation |
 | 9 | Observability | Analytics dashboard, turn metrics, structured logging |
 | 10 | Docker, CI/CD & Deployment | Multi-stage Dockerfiles, Compose, GitHub Actions |
+| JARVIS | Desktop Automation | LiveKit RPC, double allow-list, desktop companion daemon |
+
+---
+
+## JARVIS Mode — Desktop Automation
+
+JARVIS Mode bridges NOVA's cloud/server voice agent with the user's local operating system using low-latency **LiveKit RPC**, allowing voice-activated desktop tasks (launching applications, searching the web, opening approved sites) with zero arbitrary command execution.
+
+### Architecture
+
+```
+┌─────────────────┐           LiveKit Cloud Room             ┌──────────────────┐
+│  User (Browser) │ ◄──────────────────────────────────────► │  Voice Agent     │
+│  :3000/voice    │        Data: nova.voice.events           │  Worker          │
+└─────────────────┘                                          └────────┬─────────┘
+                                                                      │ LiveKit RPC
+                                                                      │ (desktop_action)
+                                                             ┌────────▼─────────┐
+                                                             │ JARVIS Companion │
+                                                             │ (Local Host PC)  │
+                                                             └────────┬─────────┘
+                                                                      │ Subprocess / Browser
+                                                             ┌────────▼─────────┐
+                                                             │ Native Desktop   │
+                                                             │ (Notepad, Code)  │
+                                                             └──────────────────┘
+```
+
+### Key Capabilities
+- **Real-Time Presence**: The voice workspace displays a live companion status badge (`Online` / `Offline`, version, OS) driven by LiveKit participant attributes without polling.
+- **Fast-Path Command Routing**: Pre-parsed regex fast-path routes allow-listed actions in `<5ms` before hitting the LLM router, RAG retriever, or memory layers.
+- **Safe Browser Fallback**: When the companion is offline, requests to open websites generate safe, clickable link cards with `rel="noopener noreferrer"`.
+- **Wake Word (Optional, Default Off)**: Spoken commands require the wake word (e.g., *"jarvis"*); utterances without the wake word are ignored with a subtle UI notice. Typed commands automatically bypass wake word filtering.
+- **Human-in-the-Loop (HITL)**: Non-allow-listed destinations (e.g. `github.com`) require explicit user confirmation before opening.
+
+### Security Model
+1. **Double Independent Allow-Lists**: Both the backend (`backend/app/desktop/allowlist.json`) and the desktop companion (`desktop-companion/allowlist.json`) independently enforce strict allow-lists. The companion rejects any unknown application or host.
+2. **Caller-Kind Authorization**: The companion only executes RPC calls originating from authorized agents (`rtc.ParticipantKind.PARTICIPANT_KIND_AGENT` or verified `nova.agent.name` attribute).
+3. **Server-Side Kill Switch**: The per-user toggle `Enable desktop actions` is enforced server-side in both the fast-path parser and tool execution layers; when disabled, actions are rejected and audited.
+4. **Scheme Isolation**: Only `https://` is permitted. Dangerous URI schemes (`file://`, `javascript:`, `data:`, `search:`) are strictly blocked.
+5. **Rate Limiting**: Capped at 10 desktop actions per minute per user.
+6. **Zero Credential Storage**: Passwords and tokens are never logged or stored to disk.
+
+### Companion Setup & Execution
+
+#### Option A: Run via Batch Script (Windows)
+```cmd
+cd desktop-companion
+run_companion.bat
+```
+
+#### Option B: Run via Python CLI
+```bash
+cd desktop-companion
+python -m venv .venv
+
+# On Windows:
+.\.venv\Scripts\Activate.ps1
+# On Linux/macOS:
+source .venv/bin/activate
+
+pip install -e .
+jarvis-companion --api-url http://localhost:8000
+```
+
+When prompted, enter your account email and password. The companion will fetch an ephemeral token and connect to your LiveKit room.
+
+### 6-Command Demo Script
+
+Try these voice or typed commands in the Voice Workspace:
+1. `open notepad` ➔ Opens Windows Notepad; companion confirms `Opened Notepad.`
+2. `open vs code` ➔ Launches Visual Studio Code via `code`.
+3. `open youtube` ➔ Opens `https://www.youtube.com` in your default browser.
+4. `search google for livekit agents` ➔ Opens Google search results.
+5. `open github.com` ➔ Triggers HITL confirmation dialog; click **Approve** to open.
+6. `open file:///C:/Windows/System32/cmd.exe` ➔ Rejected by security validation (unsafe scheme).
 
 ---
 
@@ -306,6 +382,12 @@ nova/
 - `DELETE /memory/{id}` — Delete a specific memory
 - `DELETE /memory` — Clear all memories
 - `PATCH /memory/settings` — Toggle memory enabled/disabled
+
+### Desktop Actions (JARVIS Mode)
+- `GET /desktop/settings` — Get current user desktop actions and wake-word configuration
+- `PATCH /desktop/settings` — Update desktop actions and wake-word settings
+- `GET /desktop/allowlist` — Read-only view of allow-listed applications and domains
+- `GET /desktop/actions` — User-scoped, paginated desktop action audit history
 
 ### Admin
 - `GET /admin/audit-logs` — Audit log listing (admin only)

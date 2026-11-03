@@ -123,11 +123,11 @@ class TestRateLimiting:
 
         try:
             for i in range(5):
-                resp = client.post("/auth/login", json={"email": f"test{i}@test.com", "password": "wrong"})
+                resp = client.post("/auth/login", json={"email": f"test{i}@test.com", "password": "wrongpassword"})
                 assert resp.status_code in (401, 429)
 
             # 6th request should be rate limited
-            resp = client.post("/auth/login", json={"email": "test@test.com", "password": "wrong"})
+            resp = client.post("/auth/login", json={"email": "test@test.com", "password": "wrongpassword"})
             assert resp.status_code == 429
             assert "Too many requests" in resp.json()["detail"]
         finally:

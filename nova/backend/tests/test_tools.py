@@ -101,6 +101,9 @@ def test_default_registry_contains_all_builtin_tools():
         "document_reader",
         "create_report",
         "RAG_search",
+        "open_application",
+        "open_website",
+        "search_web",
     }
     assert all(schema["type"] == "function" for schema in registry.get_schemas())
 

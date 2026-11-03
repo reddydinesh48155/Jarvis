@@ -274,7 +274,32 @@ class MetricsTracker:
                         })
 
                     tools.sort(key=lambda t: t["calls"], reverse=True)
-                    return {"tools": tools, "total_tool_calls": total_calls}
+
+                    # Extract desktop actions breakdown
+                    desktop_tool_prefixes = ("fast_path:", "open_application", "open_website", "search_web")
+                    desktop_items = [
+                        t for t in tools
+                        if any(t["tool_name"].startswith(p) for p in desktop_tool_prefixes)
+                    ]
+                    desktop_actions = [
+                        {
+                            "action": d["tool_name"].removeprefix("fast_path:"),
+                            "calls": d["calls"],
+                            "success_count": d["success_count"],
+                            "failure_count": d["failure_count"],
+                            "success_rate": d["success_rate"],
+                            "avg_latency_ms": d["avg_execution_time_ms"],
+                        }
+                        for d in desktop_items
+                    ]
+                    total_desktop = sum(d["calls"] for d in desktop_actions)
+
+                    return {
+                        "tools": tools,
+                        "desktop_actions": desktop_actions,
+                        "total_tool_calls": total_calls,
+                        "total_desktop_actions": total_desktop,
+                    }
             except Exception as exc:
                 logger.debug("DB query failed in get_tool_metrics: %s", exc)
 
@@ -306,7 +331,30 @@ class MetricsTracker:
             })
 
         tools.sort(key=lambda t: t["calls"], reverse=True)
-        return {"tools": tools, "total_tool_calls": total_calls}
+        desktop_tool_prefixes = ("fast_path:", "open_application", "open_website", "search_web")
+        desktop_items = [
+            t for t in tools
+            if any(t["tool_name"].startswith(p) for p in desktop_tool_prefixes)
+        ]
+        desktop_actions = [
+            {
+                "action": d["tool_name"].removeprefix("fast_path:"),
+                "calls": d["calls"],
+                "success_count": d["success_count"],
+                "failure_count": d["failure_count"],
+                "success_rate": d["success_rate"],
+                "avg_latency_ms": d["avg_execution_time_ms"],
+            }
+            for d in desktop_items
+        ]
+        total_desktop = sum(d["calls"] for d in desktop_actions)
+
+        return {
+            "tools": tools,
+            "desktop_actions": desktop_actions,
+            "total_tool_calls": total_calls,
+            "total_desktop_actions": total_desktop,
+        }
 
 
 # Global metrics tracker instance

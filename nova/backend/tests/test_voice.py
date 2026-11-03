@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+from app.core.config import settings
+
 
 def register_and_get_access_token(client, email="voice@example.com"):
     response = client.post(
@@ -34,16 +36,17 @@ def test_voice_token_returns_livekit_connection_details(client):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["server_url"] == "wss://test.livekit.cloud"
+    # Use the actual settings value — the real .env may override the test default
+    assert body["server_url"] == settings.livekit_url
     assert body["room_name"].startswith("nova-user-")
     assert body["participant_identity"] == body["room_name"]
     assert body["participant_token"] == "header.payload.signature"
     assert body["expires_in"] == 3600
 
-    access_token_factory.assert_called_once_with("test-livekit-api-key", "test-livekit-api-secret")
+    access_token_factory.assert_called_once_with(settings.livekit_api_key, settings.livekit_api_secret)
     grants = token_builder.with_grants.call_args.args[0]
     assert grants.room_join is True
     assert grants.can_publish is True
     assert grants.can_subscribe is True
     assert grants.can_publish_data is True
-    assert token_builder.with_room_config.call_args.args[0].agents[0].agent_name == "nova-voice"
+    assert token_builder.with_room_config.call_args.args[0].agents[0].agent_name == settings.livekit_agent_name
