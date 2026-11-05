@@ -408,6 +408,28 @@ class TestDesktopBridge:
         assert result.code == "success"
 
     @pytest.mark.asyncio
+    async def test_companion_found_uuid_hyphen_variation(self):
+        from app.desktop.bridge import DesktopBridge
+        room = MagicMock()
+        companion_p = MagicMock()
+        companion_p.identity = "companion:5c36c3f71539448a8390169f0f7a1fb4"
+        companion_p.attributes = {"role": "desktop-companion"}
+        # Companion registered without hyphens
+        room.remote_participants = {"companion:5c36c3f71539448a8390169f0f7a1fb4": companion_p}
+        room.local_participant = MagicMock()
+        room.local_participant.perform_rpc = AsyncMock(
+            return_value=json.dumps({"ok": True, "message": "Opened.", "code": "success"})
+        )
+        # Bridge created with canonical hyphenated UUID
+        bridge = DesktopBridge(room=room, user_id="5c36c3f7-1539-448a-8390-169f0f7a1fb4")
+        result = await bridge.execute("open_app", {"app": "notepad"})
+        assert result.ok is True
+        assert result.code == "success"
+        room.local_participant.perform_rpc.assert_awaited_once()
+        call_kwargs = room.local_participant.perform_rpc.await_args.kwargs
+        assert call_kwargs["destination_identity"] == "companion:5c36c3f71539448a8390169f0f7a1fb4"
+
+    @pytest.mark.asyncio
     async def test_rpc_timeout(self, bridge, mock_room):
         async def slow_rpc(**kwargs):
             await asyncio.sleep(1)

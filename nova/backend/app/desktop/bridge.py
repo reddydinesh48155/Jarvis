@@ -37,9 +37,15 @@ class DesktopBridge:
 
     def _find_companion(self) -> Any | None:
         """Locate the companion participant in the room by identity and attribute."""
+        user_clean = self._user_id.replace("-", "").lower()
+        expected_identities = {
+            f"{COMPANION_IDENTITY_PREFIX}{self._user_id}".lower(),
+            f"{COMPANION_IDENTITY_PREFIX}{user_clean}",
+        }
         for identity, participant in self._room.remote_participants.items():
-            if identity == self._companion_identity:
-                attrs = participant.attributes or {}
+            norm_id = str(identity).replace("-", "").lower()
+            if str(identity).lower() in expected_identities or norm_id == f"{COMPANION_IDENTITY_PREFIX}{user_clean}":
+                attrs = getattr(participant, "attributes", {}) or {}
                 if attrs.get("role") == "desktop-companion":
                     return participant
         return None
@@ -73,9 +79,10 @@ class DesktopBridge:
         request_payload = json.dumps({"action": action, **payload})
 
         try:
+            target_identity = getattr(companion, "identity", self._companion_identity)
             response_str = await asyncio.wait_for(
                 self._room.local_participant.perform_rpc(
-                    destination_identity=self._companion_identity,
+                    destination_identity=target_identity,
                     method=RPC_METHOD,
                     payload=request_payload,
                 ),

@@ -242,10 +242,10 @@ async def run_companion(url: str, token: str) -> None:
     })
 
     # Register the RPC handler
-    await room.local_participant.register_rpc_method(RPC_METHOD, handle_rpc)
+    room.local_participant.register_rpc_method(RPC_METHOD, handle_rpc)
     try:
-        await room.local_participant.register_rpc_method("desktop.open_app", handle_rpc)
-        await room.local_participant.register_rpc_method("desktop.open_url", handle_rpc)
+        room.local_participant.register_rpc_method("desktop.open_app", handle_rpc)
+        room.local_participant.register_rpc_method("desktop.open_url", handle_rpc)
     except Exception:
         pass
     logger.info("registered RPC method '%s' — waiting for commands...", RPC_METHOD)
