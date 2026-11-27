@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import secrets
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import UserResponse, get_current_admin
-from app.db.models import AuditLog, User
+from app.db.models import AuditLog, InviteCode, User
 from app.db.session import get_db
 from app.tools.audit import audit_logger
 
@@ -131,4 +132,68 @@ async def list_users(
     results = (await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all()
     users = [UserResponse.model_validate(u) for u in results]
     return UserListResponse(users=users, total=total)
+
+
+class CreateInviteRequest(BaseModel):
+    expires_in_days: int = 7
+
+
+class InviteCodeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    code: str
+    is_revoked: bool
+    created_at: datetime
+    expires_at: datetime | None
+    used_at: datetime | None
+    created_by_user_id: UUID | None
+    used_by_user_id: UUID | None
+
+
+@router.post("/invites", response_model=InviteCodeResponse, status_code=status.HTTP_201_CREATED)
+async def create_invite(
+    payload: CreateInviteRequest | None = None,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> InviteCodeResponse:
+    """Generate a single-use registration invite code (admin only)."""
+    days = payload.expires_in_days if payload else 7
+    expires_at = datetime.now(timezone.utc) + timedelta(days=days) if days > 0 else None
+    code = f"nova_{secrets.token_urlsafe(16)}"
+
+    invite = InviteCode(
+        code=code,
+        created_by_user_id=admin.id,
+        is_revoked=False,
+        expires_at=expires_at,
+    )
+    db.add(invite)
+    await db.commit()
+    await db.refresh(invite)
+    return InviteCodeResponse.model_validate(invite)
+
+
+@router.get("/invites", response_model=list[InviteCodeResponse])
+async def list_invites(
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[InviteCodeResponse]:
+    """List all invite codes (admin only)."""
+    results = (await db.scalars(select(InviteCode).order_by(InviteCode.created_at.desc()))).all()
+    return [InviteCodeResponse.model_validate(i) for i in results]
+
+
+@router.delete("/invites/{code}", status_code=status.HTTP_200_OK)
+async def revoke_invite(
+    code: str,
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Revoke an invite code (admin only)."""
+    invite = await db.scalar(select(InviteCode).where(InviteCode.code == code))
+    if invite is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite code not found")
+    invite.is_revoked = True
+    await db.commit()
+    return {"status": "revoked", "code": code}
 

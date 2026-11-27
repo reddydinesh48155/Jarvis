@@ -15,7 +15,13 @@ import type {
   DesktopActionsListResponse,
 } from "@/types/desktop";
 
-const API_URL = "/api/proxy";
+const API_URL = "/api/backend";
+
+function getCsrfToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -31,6 +37,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
+  }
+
+  const csrfToken = getCsrfToken();
+  const method = (init.method || "GET").toUpperCase();
+  if (csrfToken && !headers.has("X-CSRF-Token") && ["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
+    headers.set("X-CSRF-Token", csrfToken);
   }
 
   const response = await fetch(`${API_URL}${path}`, {

@@ -1,0 +1,175 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nova}
+      POSTGRES_USER: ${POSTGRES_USER:-nova}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nova}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_hosted_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nova} -d ${POSTGRES_DB:-nova}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_hosted_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://nova:nova@postgres:5432/nova}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set in .env}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      REFRESH_COOKIE_NAME: ${REFRESH_COOKIE_NAME:-refresh_token}
+      SECURE_COOKIES: ${SECURE_COOKIES:-false}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
+      LIVEKIT_URL: ${LIVEKIT_URL:?LIVEKIT_URL must be set in .env}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY must be set in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET must be set in .env}
+      LIVEKIT_AGENT_NAME: ${LIVEKIT_AGENT_NAME:-nova-voice}
+      LIVEKIT_TOKEN_TTL_SECONDS: ${LIVEKIT_TOKEN_TTL_SECONDS:-3600}
+
+      # Hosted Providers & Keys (No Ollama / Whisper on host)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_LLM_MODEL: ${GROQ_LLM_MODEL:-qwen/qwen3.8-27b}
+      GROQ_STT_MODEL: ${GROQ_STT_MODEL:-whisper-large-v3-turbo}
+
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_LLM_MODEL: ${GEMINI_LLM_MODEL:-gemini-3-flash-preview}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
+
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_STT_MODEL: ${DEEPGRAM_STT_MODEL:-nova-3}
+      DEEPGRAM_TTS_MODEL: ${DEEPGRAM_TTS_MODEL:-aura-asteria-en}
+
+      LLM_PROVIDERS: ${LLM_PROVIDERS:-groq,gemini}
+      STT_PROVIDERS: ${STT_PROVIDERS:-groq,deepgram}
+      TTS_PROVIDERS: ${TTS_PROVIDERS:-piper,deepgram}
+      EMBEDDING_PROVIDERS: ${EMBEDDING_PROVIDERS:-gemini,hash}
+      RAG_EMBEDDING_PROVIDER: ${RAG_EMBEDDING_PROVIDER:-gemini}
+      RAG_EMBEDDING_DIMENSION: ${RAG_EMBEDDING_DIMENSION:-768}
+
+      # Demo Usage Caps & Session Guards
+      DAILY_VOICE_SECONDS_PER_USER: ${DAILY_VOICE_SECONDS_PER_USER:-600}
+      DAILY_LLM_TURNS_PER_USER: ${DAILY_LLM_TURNS_PER_USER:-50}
+      DAILY_TOKENS_PER_USER: ${DAILY_TOKENS_PER_USER:-100000}
+      DAILY_GLOBAL_VOICE_SECONDS: ${DAILY_GLOBAL_VOICE_SECONDS:-7200}
+      DAILY_GLOBAL_LLM_TURNS: ${DAILY_GLOBAL_LLM_TURNS:-500}
+      DAILY_GLOBAL_TOKENS: ${DAILY_GLOBAL_TOKENS:-1000000}
+      LIVEKIT_IDLE_TIMEOUT_SECONDS: ${LIVEKIT_IDLE_TIMEOUT_SECONDS:-300}
+      LIVEKIT_MAX_SESSION_SECONDS: ${LIVEKIT_MAX_SESSION_SECONDS:-1800}
+
+      # Safety & Monitoring
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-open}
+      ACCOUNT_LOCKOUT_MAX_ATTEMPTS: ${ACCOUNT_LOCKOUT_MAX_ATTEMPTS:-5}
+      ACCOUNT_LOCKOUT_DURATION_MINUTES: ${ACCOUNT_LOCKOUT_DURATION_MINUTES:-15}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8000/health/ready\")' "]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    command: >-
+      sh -c "alembic upgrade head &&
+      uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  voice-agent:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.agent
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://nova:nova@postgres:5432/nova}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set in .env}
+      LIVEKIT_URL: ${LIVEKIT_URL:?LIVEKIT_URL must be set in .env}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY must be set in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET must be set in .env}
+      LIVEKIT_AGENT_NAME: ${LIVEKIT_AGENT_NAME:-nova-voice}
+      LIVEKIT_TOKEN_TTL_SECONDS: ${LIVEKIT_TOKEN_TTL_SECONDS:-3600}
+
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_LLM_MODEL: ${GROQ_LLM_MODEL:-qwen/qwen3.8-27b}
+      GROQ_STT_MODEL: ${GROQ_STT_MODEL:-whisper-large-v3-turbo}
+
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_LLM_MODEL: ${GEMINI_LLM_MODEL:-gemini-3-flash-preview}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
+
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_STT_MODEL: ${DEEPGRAM_STT_MODEL:-nova-3}
+      DEEPGRAM_TTS_MODEL: ${DEEPGRAM_TTS_MODEL:-aura-asteria-en}
+
+      LLM_PROVIDERS: ${LLM_PROVIDERS:-groq,gemini}
+      STT_PROVIDERS: ${STT_PROVIDERS:-groq,deepgram}
+      TTS_PROVIDERS: ${TTS_PROVIDERS:-piper,deepgram}
+      EMBEDDING_PROVIDERS: ${EMBEDDING_PROVIDERS:-gemini,hash}
+      RAG_EMBEDDING_DIMENSION: ${RAG_EMBEDDING_DIMENSION:-768}
+
+      LIVEKIT_IDLE_TIMEOUT_SECONDS: ${LIVEKIT_IDLE_TIMEOUT_SECONDS:-300}
+      LIVEKIT_MAX_SESSION_SECONDS: ${LIVEKIT_MAX_SESSION_SECONDS:-1800}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import os; os.kill(1, 0)' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://backend:8000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  postgres_hosted_data:
+  redis_hosted_data:
+

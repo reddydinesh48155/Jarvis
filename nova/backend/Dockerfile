@@ -21,17 +21,15 @@ RUN groupadd --gid 1000 nova \
 
 WORKDIR /app
 
-COPY --from=builder /build/wheels /tmp/wheels
 COPY pyproject.toml ./
-RUN python -m pip install --upgrade pip \
-    && python -m pip install --no-cache-dir /tmp/wheels/*.whl \
-    && rm -rf /tmp/wheels
+RUN --mount=type=bind,from=builder,source=/build/wheels,target=/tmp/wheels \
+    python -m pip install --no-cache-dir /tmp/wheels/*.whl \
+    && find /usr/local/lib/python3.11 -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 
-COPY alembic.ini ./
-COPY alembic ./alembic
-COPY app ./app
+COPY --chown=nova:nova alembic.ini ./
+COPY --chown=nova:nova alembic ./alembic
+COPY --chown=nova:nova app ./app
 
-RUN chown -R nova:nova /app
 USER nova
 
 EXPOSE 8000

@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JARVIS 3D Holographic Sphere — WebGL / Three.js Test</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    body, html {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: #ffffff;
+    }
+    #webgl-container {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+    /* Holographic Cyber HUD Overlay */
+    .hud {
+      position: absolute;
+      z-index: 10;
+      pointer-events: none;
+    }
+    .hud-top-left {
+      top: 28px;
+      left: 32px;
+    }
+    .hud-top-right {
+      top: 28px;
+      right: 32px;
+      text-align: right;
+    }
+    .hud-bottom {
+      bottom: 28px;
+      left: 50%;
+      transform: translateX(-50%);
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      background: rgba(0, 210, 255, 0.08);
+      border: 1px solid rgba(0, 210, 255, 0.35);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.18em;
+      color: #00d2ff;
+      margin-bottom: 10px;
+      box-shadow: 0 0 15px rgba(0, 210, 255, 0.2);
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #00d2ff;
+      box-shadow: 0 0 8px #00d2ff;
+      animation: pulse 1.8s infinite ease-in-out;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.75); }
+    }
+    h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      background: linear-gradient(135deg, #00d2ff 0%, #b845ff 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    p.subtitle {
+      font-size: 13px;
+      color: rgba(255, 255, 255, 0.6);
+      margin-top: 4px;
+      letter-spacing: 0.02em;
+    }
+    .metrics {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.7);
+      font-family: monospace;
+    }
+    .metrics span {
+      color: #00d2ff;
+      font-weight: 600;
+    }
+    .hud-controls-hint {
+      pointer-events: auto;
+      padding: 8px 18px;
+      border-radius: 12px;
+      background: rgba(10, 10, 18, 0.75);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(8px);
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.65);
+      letter-spacing: 0.03em;
+    }
+    .hud-controls-hint kbd {
+      background: rgba(255, 255, 255, 0.12);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #fff;
+    }
+  </style>
+
+  <!-- Import maps polyfill for ES modules with Three.js -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="webgl-container"></div>
+
+  <!-- HUD Overlay -->
+  <div class="hud hud-top-left">
+    <div class="badge">
+      <span class="pulse-dot"></span>
+      JARVIS MCP 3D Visualizer
+    </div>
+    <h1>Quantum Holographic Core</h1>
+    <p class="subtitle">WebGL &bull; GLSL Shader Particles &bull; UnrealBloom &bull; Three.js</p>
+  </div>
+
+  <div class="hud hud-top-right">
+    <div class="metrics">
+      <div>Particles: <span id="metric-particles">75,000</span></div>
+      <div>Renderer: <span>WebGL2 / Three.js r160</span></div>
+      <div>Glow Pipeline: <span>Selective Bloom (HDR)</span></div>
+      <div>FPS: <span id="metric-fps">60</span></div>
+    </div>
+  </div>
+
+  <div class="hud hud-bottom">
+    <div class="hud-controls-hint">
+      <kbd>Left Click + Drag</kbd> Rotate Camera &bull; <kbd>Scroll</kbd> Zoom &bull; <kbd>Right Click</kbd> Pan
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+    // 1. Scene & Camera Setup
+    const container = document.getElementById('webgl-container');
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x000000);
+
+    const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 0, 4.8);
+
+    // 2. WebGL Renderer
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ReinhardToneMapping;
+    renderer.toneMappingExposure = 1.6;
+    container.appendChild(renderer.domElement);
+
+    // 3. Interactive Camera Controls
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.enablePan = true;
+    controls.minDistance = 1.8;
+    controls.maxDistance = 12.0;
+    controls.autoRotate = true;
+    controls.autoRotateSpeed = 0.8;
+
+    // 4. Post-Processing Bloom Pipeline
+    const renderScene = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      1.4, // strength
+      0.45, // radius
+      0.15  // threshold
+    );
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(renderScene);
+    composer.addPass(bloomPass);
+
+    // 5. Generate Holographic Particles (75,000 for balanced high density & 60fps)
+    const PARTICLE_COUNT = 75000;
+    document.getElementById('metric-particles').textContent = PARTICLE_COUNT.toLocaleString();
+
+    const positions = new Float32Array(PARTICLE_COUNT * 3);
+    const colors = new Float32Array(PARTICLE_COUNT * 3);
+    const scales = new Float32Array(PARTICLE_COUNT);
+    const aRandom = new Float32Array(PARTICLE_COUNT * 3);
+
+    const colorElectricBlue = new THREE.Color(0x00c8ff);
+    const colorNeonPurple = new THREE.Color(0xa800ff);
+    const colorDeepViolet = new THREE.Color(0x5200ff);
+    const colorBrightCyan = new THREE.Color(0x00ffff);
+
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const i3 = i * 3;
+
+      // Distribution: 30% dense pulsating core, 70% outer resonant spherical shell
+      const isCore = Math.random() < 0.30;
+      let radius;
+      if (isCore) {
+        radius = Math.pow(Math.random(), 0.8) * 0.9 + 0.1;
+      } else {
+        radius = 1.45 + (Math.random() - 0.5) * 0.35;
+      }
+
+      // Spherical coordinate distribution
+      const u = Math.random();
+      const v = Math.random();
+      const theta = u * 2.0 * Math.PI;
+      const phi = Math.acos(2.0 * v - 1.0);
+
+      const x = radius * Math.sin(phi) * Math.cos(theta);
+      const y = radius * Math.sin(phi) * Math.sin(theta);
+      const z = radius * Math.cos(phi);
+
+      positions[i3] = x;
+      positions[i3 + 1] = y;
+      positions[i3 + 2] = z;
+
+      // Color gradation: Core is intense electric blue/cyan, outer shell morphs into neon purple & violet
+      const distRatio = Math.min(Math.max((radius - 0.2) / 1.5, 0.0), 1.0);
+      let pColor;
+      if (distRatio < 0.4) {
+        pColor = colorBrightCyan.clone().lerp(colorElectricBlue, distRatio / 0.4);
+      } else {
+        pColor = colorElectricBlue.clone().lerp(colorNeonPurple, (distRatio - 0.4) / 0.6);
+      }
+      if (Math.random() > 0.88) {
+        pColor.lerp(colorDeepViolet, 0.7);
+      }
+
+      colors[i3] = pColor.r;
+      colors[i3 + 1] = pColor.g;
+      colors[i3 + 2] = pColor.b;
+
+      scales[i] = Math.random() * 1.8 + 0.4;
+      aRandom[i3] = Math.random();
+      aRandom[i3 + 1] = Math.random();
+      aRandom[i3 + 2] = Math.random();
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('aScale', new THREE.BufferAttribute(scales, 1));
+    geometry.setAttribute('aRandom', new THREE.BufferAttribute(aRandom, 3));
+
+    // 6. Custom GLSL Vertex and Fragment Shaders
+    const particleShaderMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexColors: true,
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }
+      },
+      vertexShader: `
+        uniform float uTime;
+        uniform float uPixelRatio;
+        attribute float aScale;
+        attribute vec3 aRandom;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vColor = color;
+          vec3 pos = position;
+          float dist = length(pos);
+          vec3 norm = normalize(pos);
+
+          // Multi-frequency wave displacement across spherical coordinates
+          float wave1 = sin(pos.x * 2.8 + uTime * 2.2) * cos(pos.y * 2.8 + uTime * 1.8);
+          float wave2 = sin(pos.z * 3.2 - uTime * 1.6) * cos(dist * 5.0 - uTime * 2.8);
+          float ripple = sin(dist * 8.0 - uTime * 3.5 + aRandom.x * 6.28) * 0.05;
+
+          // Apply volumetric waves
+          pos += norm * (wave1 * 0.14 + wave2 * 0.09 + ripple);
+
+          vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+
+          // Responsive perspective scale attenuation
+          gl_PointSize = aScale * uPixelRatio * (32.0 / -mvPosition.z);
+
+          // Dynamic brightness pulsing
+          vAlpha = 0.55 + 0.45 * sin(uTime * 2.0 + aRandom.y * 6.28);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          // Soft radial falloff for glowing hologram particle
+          float dist = distance(gl_PointCoord, vec2(0.5));
+          if (dist > 0.5) discard;
+
+          // High center intensity for bloom extraction
+          float glow = pow(1.0 - dist * 2.0, 2.5);
+          vec3 finalColor = vColor * (1.2 + glow * 1.5);
+          gl_FragColor = vec4(finalColor, glow * vAlpha);
+        }
+      `
+    });
+
+    const particleSystem = new THREE.Points(geometry, particleShaderMaterial);
+    scene.add(particleSystem);
+
+    // 7. Holographic Orbital Concentric Rings
+    const createRing = (radius, tiltX, tiltZ, colorHex, opacity) => {
+      const ringGeo = new THREE.TorusGeometry(radius, 0.007, 16, 120);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        wireframe: true,
+        transparent: true,
+        opacity: opacity,
+        blending: THREE.AdditiveBlending
+      });
+      const mesh = new THREE.Mesh(ringGeo, ringMat);
+      mesh.rotation.x = tiltX;
+      mesh.rotation.z = tiltZ;
+      scene.add(mesh);
+      return mesh;
+    };
+
+    const ring1 = createRing(1.68, Math.PI * 0.4, 0, 0x00d2ff, 0.4);
+    const ring2 = createRing(1.78, -Math.PI * 0.3, Math.PI * 0.2, 0xa800ff, 0.35);
+    const ring3 = createRing(1.90, Math.PI * 0.1, -Math.PI * 0.25, 0x00ffff, 0.25);
+
+    // 8. FPS Monitor & Clock
+    const clock = new THREE.Clock();
+    let frameCount = 0;
+    let lastFpsUpdate = performance.now();
+    const fpsElement = document.getElementById('metric-fps');
+
+    // 9. Animation Loop
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const elapsedTime = clock.getElapsedTime();
+      particleShaderMaterial.uniforms.uTime.value = elapsedTime;
+
+      // Rotate particle cloud gently
+      particleSystem.rotation.y = elapsedTime * 0.08;
+      particleSystem.rotation.x = Math.sin(elapsedTime * 0.05) * 0.05;
+
+      // Animate orbital rings
+      ring1.rotation.z = elapsedTime * 0.25;
+      ring2.rotation.z = -elapsedTime * 0.2;
+      ring3.rotation.y = elapsedTime * 0.15;
+
+      controls.update();
+      composer.render();
+
+      // FPS Calculation
+      frameCount++;
+      const now = performance.now();
+      if (now - lastFpsUpdate >= 500) {
+        const currentFps = Math.round((frameCount * 1000) / (now - lastFpsUpdate));
+        fpsElement.textContent = currentFps;
+        frameCount = 0;
+        lastFpsUpdate = now;
+      }
+    }
+
+    animate();
+
+    // 10. Responsive Window Resizing
+    window.addEventListener('resize', () => {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+
+      renderer.setSize(width, height);
+      composer.setSize(width, height);
+      particleShaderMaterial.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio, 2);
+    });
+  </script>
+</body>
+</html>

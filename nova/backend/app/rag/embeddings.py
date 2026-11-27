@@ -139,6 +139,58 @@ class HashEmbeddingProvider(EmbeddingProvider):
         return self._validate([self._vector(text) for text in texts], len(texts))
 
 
+class GeminiEmbeddingProvider(EmbeddingProvider):
+    """Hosted embedding provider via Google Gemini API."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        dimension: int = 768,
+        timeout: float | None = None,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+    ) -> None:
+        self.api_key = api_key or settings.gemini_api_key
+        self.model = model or settings.gemini_embedding_model
+        self.dimension = dimension
+        self.timeout = timeout or settings.rag_embedding_timeout_seconds
+        self.base_url = base_url.rstrip("/")
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if not self.is_configured:
+            raise RuntimeError("Gemini API key is not configured")
+
+        url = f"{self.base_url}/models/{self.model}:batchEmbedContents?key={self.api_key}"
+        requests_payload = [
+            {
+                "model": f"models/{self.model}",
+                "content": {"parts": [{"text": text}]},
+                "outputDimensionality": self.dimension,
+            }
+            for text in texts
+        ]
+        payload = {"requests": requests_payload}
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(url, json=payload)
+                if response.status_code == 429:
+                    raise RuntimeError("Gemini embedding rate limit exceeded (429)")
+                response.raise_for_status()
+                data = response.json()
+                raw_embeddings = data.get("embeddings", [])
+                vectors = [item.get("values", []) for item in raw_embeddings]
+                return self._validate(vectors, len(texts))
+        except Exception as exc:
+            raise RuntimeError(f"Gemini embedding failed: {exc}") from exc
+
+
 class FallbackEmbeddingProvider(EmbeddingProvider):
     """Use Ollama when available and keep local development usable when it is not."""
 
@@ -159,8 +211,14 @@ class FallbackEmbeddingProvider(EmbeddingProvider):
 
 @lru_cache(maxsize=1)
 def get_default_embedding_provider() -> EmbeddingProvider:
-    """Build the configured local provider once per process."""
+    """Build the configured embedding provider chain (Gemini, Ollama, Hash)."""
     fallback = HashEmbeddingProvider()
     if settings.rag_embedding_provider.lower() == "hash":
         return fallback
-    return FallbackEmbeddingProvider(OllamaEmbeddingProvider(), fallback)
+    try:
+        from app.voice.providers.chain import build_embedding_chain
+
+        return build_embedding_chain(dimension=settings.rag_embedding_dimension)
+    except Exception as exc:
+        logger.warning("failed to build embedding chain, falling back to hash: %s", exc)
+        return fallback

@@ -184,6 +184,33 @@ class VoicePipeline:
         # Step 1: STT
         await self._set_state("thinking")
 
+        # Demo Usage Guard check for voice seconds
+        audio_duration = len(audio_data) / float(sample_rate * 2) if sample_rate > 0 else 0.0
+        try:
+            from app.db.session import SessionLocal
+            from app.services.usage_guard import usage_guard, DemoLimitReachedException
+            from uuid import UUID
+
+            uid = None
+            if self.context.user_id:
+                try:
+                    uid = UUID(str(self.context.user_id))
+                except Exception:
+                    uid = None
+
+            async with SessionLocal() as db:
+                await usage_guard.check_and_increment(
+                    db=db,
+                    user_id=uid,
+                    voice_seconds=audio_duration,
+                )
+        except DemoLimitReachedException as exc:
+            logger.warning("Spoken turn blocked by demo limit cap: %s", exc)
+            await self._handle_limit_reached(turn_metrics, turn_start_time, str(exc))
+            return
+        except Exception as exc:
+            logger.debug("Non-fatal usage check error: %s", exc)
+
         stt_start_time = time.perf_counter()
         try:
             raw_transcript = await self.stt.transcribe(audio_data, sample_rate=sample_rate)
@@ -257,6 +284,38 @@ class VoicePipeline:
             return
 
         await self._execute_turn(transcript, turn_metrics, turn_start_time)
+
+    async def _handle_limit_reached(
+        self,
+        turn_metrics: TurnMetricsData,
+        turn_start_time: float,
+        message: str = "Demo limit reached.",
+    ) -> None:
+        """Inform the user gracefully via UI event and spoken TTS when demo caps are reached."""
+        spoken_text = "Demo limit reached. Please try again tomorrow."
+        await self._emit({
+            "type": "error",
+            "stage": "usage_limit",
+            "message": spoken_text,
+        })
+        await self._emit({
+            "type": "agent_transcript",
+            "text": spoken_text,
+            "is_final": True,
+        })
+        await self._set_state("speaking")
+        try:
+            async for chunk in self.tts.synthesize(spoken_text):
+                if self._is_interrupted:
+                    break
+                if self.on_audio_chunk is not None:
+                    await self.on_audio_chunk(chunk)
+        except Exception as exc:
+            logger.debug("TTS synthesis failed during limit notification: %s", exc)
+        if not self._is_interrupted:
+            await self._set_state("listening")
+        turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
+        await self.metrics_tracker.record_turn(turn_metrics)
 
     async def _handle_fast_path(
         self,
@@ -682,6 +741,32 @@ class VoicePipeline:
 
         if self._is_interrupted:
             return
+
+        # Demo Usage Guard check for LLM turn
+        try:
+            from app.db.session import SessionLocal
+            from app.services.usage_guard import usage_guard, DemoLimitReachedException
+            from uuid import UUID
+
+            uid = None
+            if self.context.user_id:
+                try:
+                    uid = UUID(str(self.context.user_id))
+                except Exception:
+                    uid = None
+
+            async with SessionLocal() as db:
+                await usage_guard.check_and_increment(
+                    db=db,
+                    user_id=uid,
+                    llm_turns=1,
+                )
+        except DemoLimitReachedException as exc:
+            logger.warning("Turn blocked by demo limit cap: %s", exc)
+            await self._handle_limit_reached(turn_metrics, turn_start_time, str(exc))
+            return
+        except Exception as exc:
+            logger.debug("Non-fatal usage check error: %s", exc)
 
         # Step 2: Intent classification & multi-agent routing
         selected_agent, routing_reason = await self.router.route(

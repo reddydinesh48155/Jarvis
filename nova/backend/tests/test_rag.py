@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -23,7 +24,7 @@ from app.tools.builtin.rag_search import RAGSearchTool
 from app.voice.providers.mock import MockLLM
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def rag_database() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     engine = create_async_engine(
         "sqlite+aiosqlite://",

@@ -22,7 +22,10 @@ from livekit.agents import AgentServer, AutoSubscribe, JobContext, cli
 from app.agents.registry import create_default_registry
 from app.agents.router import AgentRouter
 from app.core.config import settings
+from app.core.sentry import init_sentry
 from app.desktop.bridge import DesktopBridge
+
+init_sentry("nova-voice-agent")
 from app.voice.pipeline import VoicePipeline
 from app.voice.providers.base import LLMProvider, STTProvider, TTSProvider
 from app.voice.providers.mock import MockLLM, MockSTT, MockTTS
@@ -113,26 +116,12 @@ class SilenceDetector:
 
 
 def create_default_providers() -> tuple[STTProvider, LLMProvider, TTSProvider]:
-    """Instantiate default local providers with graceful mock fallbacks."""
-    # STT
-    try:
-        import faster_whisper  # noqa: F401
+    """Instantiate resilient ProviderChains (Groq, Gemini, Deepgram, Piper, Ollama) with circuit breaker."""
+    from app.voice.providers.chain import build_llm_chain, build_stt_chain, build_tts_chain
 
-        stt: STTProvider = FasterWhisperSTT()
-    except Exception:
-        logger.info("using MockSTT provider (faster-whisper not installed)")
-        stt = MockSTT(transcription="Can you help me organize my priorities for today?")
-
-    # LLM
-    llm: LLMProvider = OllamaLLM()
-
-    # TTS
-    if shutil.which(settings.piper_binary_path):
-        tts: TTSProvider = PiperTTS()
-    else:
-        logger.info("using MockTTS provider (piper binary not found on PATH)")
-        tts = MockTTS()
-
+    stt = build_stt_chain()
+    llm = build_llm_chain()
+    tts = build_tts_chain()
     return stt, llm, tts
 
 
@@ -241,8 +230,13 @@ async def entrypoint(ctx: JobContext) -> None:
         bridge = DesktopBridge(room=ctx.room, user_id=user_id_str)
         pipeline.context.metadata["desktop_bridge"] = bridge
 
+    session_start_time = time.monotonic()
+    last_activity_time = time.monotonic()
+
     @ctx.room.on("data_received")
     def on_data_received(data_packet: rtc.DataPacket) -> None:
+        nonlocal last_activity_time
+        last_activity_time = time.monotonic()
         try:
             raw_text = data_packet.data.decode("utf-8")
             payload = json.loads(raw_text)
@@ -253,11 +247,53 @@ async def entrypoint(ctx: JobContext) -> None:
         except Exception:
             logger.warning("failed to process incoming room data packet")
 
+    async def session_watchdog() -> None:
+        """Enforces idle timeout and maximum session length to conserve LiveKit minutes."""
+        while True:
+            await asyncio.sleep(5)
+            now = time.monotonic()
+            if settings.livekit_max_session_seconds > 0 and (now - session_start_time) > settings.livekit_max_session_seconds:
+                logger.warning(
+                    "LiveKit room %s exceeded MAX session duration (%ds); disconnecting.",
+                    ctx.room.name,
+                    settings.livekit_max_session_seconds,
+                )
+                try:
+                    await publish_event({
+                        "type": "session_terminated",
+                        "reason": "max_session_duration_exceeded",
+                        "limit_seconds": settings.livekit_max_session_seconds,
+                    })
+                    await ctx.room.disconnect()
+                except Exception:
+                    pass
+                break
+
+            if settings.livekit_idle_timeout_seconds > 0 and (now - last_activity_time) > settings.livekit_idle_timeout_seconds:
+                logger.warning(
+                    "LiveKit room %s reached IDLE timeout (%ds); disconnecting.",
+                    ctx.room.name,
+                    settings.livekit_idle_timeout_seconds,
+                )
+                try:
+                    await publish_event({
+                        "type": "session_terminated",
+                        "reason": "idle_timeout",
+                        "limit_seconds": settings.livekit_idle_timeout_seconds,
+                    })
+                    await ctx.room.disconnect()
+                except Exception:
+                    pass
+                break
+
+    watchdog_task = asyncio.create_task(session_watchdog())
     detector = SilenceDetector()
     pipeline_task: asyncio.Task[None] | None = None
 
     try:
         async for audio_event in stream:
+            last_activity_time = time.monotonic()
+            speaking_now, completed_frames = detector.observe(audio_event.frame)
             speaking_now, completed_frames = detector.observe(audio_event.frame)
 
             # User Interruption: if user begins speaking while agent is actively speaking, interrupt!
@@ -283,6 +319,8 @@ async def entrypoint(ctx: JobContext) -> None:
             )
 
     finally:
+        if watchdog_task is not None and not watchdog_task.done():
+            watchdog_task.cancel()
         if pipeline_task is not None:
             pipeline.interrupt()
             try:

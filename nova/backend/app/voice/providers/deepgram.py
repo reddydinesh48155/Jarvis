@@ -1,0 +1,130 @@
+"""Deepgram hosted STT and TTS provider implementations using HTTPX."""
+
+from __future__ import annotations
+
+import io
+import logging
+import wave
+from collections.abc import AsyncIterator
+
+import httpx
+
+from app.core.config import settings
+from app.voice.providers.base import ProviderError, STTProvider, TTSProvider
+from app.voice.providers.groq import pcm_to_wav
+
+logger = logging.getLogger("nova.voice.providers.deepgram")
+
+
+class DeepgramSTT(STTProvider):
+    """Hosted Speech-to-Text provider via Deepgram API."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout: float | None = None,
+        base_url: str = "https://api.deepgram.com/v1",
+    ) -> None:
+        self.api_key = api_key or settings.deepgram_api_key
+        self.model = model or settings.deepgram_stt_model
+        self.timeout = timeout or settings.provider_timeout_seconds
+        self.base_url = base_url.rstrip("/")
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
+
+    async def transcribe(self, audio_data: bytes, sample_rate: int = 16000) -> str:
+        if not audio_data:
+            return ""
+        if not self.is_configured:
+            raise ProviderError("Deepgram API key is not configured")
+
+        wav_bytes = pcm_to_wav(audio_data, sample_rate=sample_rate)
+        url = f"{self.base_url}/listen?model={self.model}&smart_format=true"
+        headers = {
+            "Authorization": f"Token {self.api_key}",
+            "Content-Type": "audio/wav",
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(url, headers=headers, content=wav_bytes)
+                if response.status_code == 429:
+                    raise ProviderError("Deepgram STT rate limit exceeded (429)")
+                response.raise_for_status()
+                data = response.json()
+                channels = data.get("results", {}).get("channels", [])
+                if channels:
+                    alternatives = channels[0].get("alternatives", [])
+                    if alternatives:
+                        return str(alternatives[0].get("transcript", "")).strip()
+                return ""
+        except httpx.TimeoutException as exc:
+            raise ProviderError(f"Deepgram STT timed out after {self.timeout}s: {exc}") from exc
+        except httpx.HTTPStatusError as exc:
+            raise ProviderError(
+                f"Deepgram STT HTTP error {exc.response.status_code}: {exc.response.text}"
+            ) from exc
+        except Exception as exc:
+            if isinstance(exc, ProviderError):
+                raise
+            raise ProviderError(f"Deepgram STT failed: {exc}") from exc
+
+
+class DeepgramTTS(TTSProvider):
+    """Hosted Text-to-Speech provider via Deepgram Aura API."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout: float | None = None,
+        chunk_size: int = 4096,
+        base_url: str = "https://api.deepgram.com/v1",
+    ) -> None:
+        self.api_key = api_key or settings.deepgram_api_key
+        self.model = model or settings.deepgram_tts_model
+        self.timeout = timeout or settings.provider_timeout_seconds
+        self.chunk_size = chunk_size
+        self.base_url = base_url.rstrip("/")
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
+
+    async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+        clean_text = text.strip()
+        if not clean_text:
+            return
+        if not self.is_configured:
+            raise ProviderError("Deepgram API key is not configured")
+
+        url = f"{self.base_url}/speak?model={self.model}&encoding=linear16&sample_rate=16000"
+        headers = {
+            "Authorization": f"Token {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {"text": clean_text}
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    if response.status_code == 429:
+                        raise ProviderError("Deepgram TTS rate limit exceeded (429)")
+                    if response.status_code >= 400:
+                        body = await response.aread()
+                        raise ProviderError(
+                            f"Deepgram TTS HTTP error {response.status_code}: {body.decode(errors='ignore')}"
+                        )
+                    async for chunk in response.aiter_bytes(chunk_size=self.chunk_size):
+                        if chunk:
+                            yield chunk
+        except httpx.TimeoutException as exc:
+            raise ProviderError(f"Deepgram TTS timed out after {self.timeout}s: {exc}") from exc
+        except Exception as exc:
+            if isinstance(exc, ProviderError):
+                raise
+            raise ProviderError(f"Deepgram TTS failed: {exc}") from exc
+

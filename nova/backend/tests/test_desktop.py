@@ -653,7 +653,7 @@ class TestCompanionCallerKindAndConfirmation:
 
     @staticmethod
     def _companion_main():
-        """Import companion.__main__, skipping the test if companion is not installed."""
+        """Import companion.__main__, returning None if companion is not installed."""
         import sys
         from pathlib import Path
         companion_dir = Path(__file__).resolve().parent.parent.parent / "desktop-companion" / "src"
@@ -662,14 +662,20 @@ class TestCompanionCallerKindAndConfirmation:
         try:
             from companion import __main__ as companion_main  # noqa: PLC0415
             return companion_main
-        except ModuleNotFoundError:
-            pytest.skip("companion package not available in this environment")
+        except (ModuleNotFoundError, ImportError):
+            return None
 
     @pytest.mark.asyncio
     async def test_companion_rejects_unauthorized_caller(self):
         """Companion RPC handler must reject calls from non-agent callers."""
+        try:
+            from livekit.rtc.rpc import RpcInvocationData
+        except ImportError:
+            pytest.skip("livekit-rtc not available in this environment")
+
         companion_main = self._companion_main()
-        from livekit.rtc.rpc import RpcInvocationData
+        if companion_main is None:
+            pytest.skip("livekit-rtc not available in this environment")
 
         # Call with an unauthorized caller identity (e.g. standard participant)
         companion_main._ROOM = None
@@ -692,8 +698,14 @@ class TestCompanionCallerKindAndConfirmation:
     @pytest.mark.asyncio
     async def test_companion_accepts_agent_caller(self):
         """Companion RPC handler accepts calls from agent callers."""
+        try:
+            from livekit.rtc.rpc import RpcInvocationData
+        except ImportError:
+            pytest.skip("livekit-rtc not available in this environment")
+
         companion_main = self._companion_main()
-        from livekit.rtc.rpc import RpcInvocationData
+        if companion_main is None:
+            pytest.skip("livekit-rtc not available in this environment")
 
         companion_main._ROOM = None
         data = RpcInvocationData(

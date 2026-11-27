@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.hosted.example
 node_modules/
 .next/
 *.log

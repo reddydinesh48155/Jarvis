@@ -19,6 +19,8 @@ import os
 # The @lru_cache on settings() means the first import wins.
 # ---------------------------------------------------------------------------
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-that-is-at-least-32-bytes-long")
+os.environ.setdefault("CSRF_SECRET_KEY", "test-csrf-secret-key-16-bytes")
+os.environ.setdefault("PASSWORD_HASH_ROUNDS", "12")
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite://"
 os.environ.setdefault("LIVEKIT_URL", "wss://test.livekit.cloud")
 os.environ.setdefault("LIVEKIT_API_KEY", "test-livekit-api-key")

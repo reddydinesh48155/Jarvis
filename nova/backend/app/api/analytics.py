@@ -120,3 +120,14 @@ async def get_tool_analytics(
         total_tool_calls=data["total_tool_calls"],
         total_desktop_actions=data.get("total_desktop_actions", len(desktop_actions)),
     )
+
+
+@router.get("/usage")
+async def get_demo_usage_analytics(
+    _admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return today's daily demo usage, caps, and per-user breakdown (admin only)."""
+    from app.services.usage_guard import usage_guard
+
+    return await usage_guard.get_daily_usage_summary(db=db)
