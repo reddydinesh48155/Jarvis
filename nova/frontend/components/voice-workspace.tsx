@@ -2,14 +2,20 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ConnectionState, Room, RoomEvent, Track } from "livekit-client";
+import { ConnectionState, createAudioAnalyser, isAudioTrack, Room, RoomEvent, Track } from "livekit-client";
 
+import { HologramOrb, resolveOrbVisualState } from "@/components/hologram-orb";
 import { useAuth } from "@/hooks/use-auth";
 import { getVoiceToken } from "@/lib/api";
 import type { CompanionPresence, DesktopAction } from "@/types/desktop";
 
 type VoiceStatus = "connecting" | "connected" | "disconnected";
 type AgentLifecycleState = "listening" | "thinking" | "speaking";
+
+interface AudioAnalyserHandle {
+  calculateVolume: () => number;
+  cleanup: () => Promise<void>;
+}
 
 const EVENT_TOPIC = "nova.voice.events";
 const ACK_TOPIC = "nova.voice.ack";
@@ -22,33 +28,33 @@ interface ActiveAgentInfo {
 
 const AGENT_BADGE_STYLES: Record<string, { bg: string; text: string; border: string; icon: string }> = {
   main_assistant: {
-    bg: "bg-indigo-50",
-    text: "text-indigo-700",
-    border: "border-indigo-200",
+    bg: "bg-cyan-500/10",
+    text: "text-cyan-300",
+    border: "border-cyan-400/30",
     icon: "🤖",
   },
   research: {
-    bg: "bg-emerald-50",
-    text: "text-emerald-700",
-    border: "border-emerald-200",
+    bg: "bg-emerald-500/10",
+    text: "text-emerald-300",
+    border: "border-emerald-400/30",
     icon: "🔬",
   },
   coding: {
-    bg: "bg-violet-50",
-    text: "text-violet-700",
-    border: "border-violet-200",
+    bg: "bg-violet-500/10",
+    text: "text-violet-300",
+    border: "border-violet-400/30",
     icon: "💻",
   },
   productivity: {
-    bg: "bg-amber-50",
-    text: "text-amber-700",
-    border: "border-amber-200",
+    bg: "bg-amber-500/10",
+    text: "text-amber-300",
+    border: "border-amber-400/30",
     icon: "⚡",
   },
   rag: {
-    bg: "bg-cyan-50",
-    text: "text-cyan-700",
-    border: "border-cyan-200",
+    bg: "bg-sky-500/10",
+    text: "text-sky-300",
+    border: "border-sky-400/30",
     icon: "K",
   },
 };
@@ -143,6 +149,53 @@ export function VoiceWorkspace() {
   const isConnectingRef = useRef(false);
   const intentionalDisconnectRef = useRef(false);
   const audioContainerRef = useRef<HTMLDivElement>(null);
+  const agentAnalyserRef = useRef<AudioAnalyserHandle | null>(null);
+  const micAnalyserRef = useRef<AudioAnalyserHandle | null>(null);
+  const agentStateRef = useRef<AgentLifecycleState>(agentState);
+  const isAgentSpeakingRef = useRef(isAgentSpeaking);
+  const isMicEnabledRef = useRef(isMicEnabled);
+
+  agentStateRef.current = agentState;
+  isAgentSpeakingRef.current = isAgentSpeaking;
+  isMicEnabledRef.current = isMicEnabled;
+
+  const cleanupAgentAnalyser = useCallback(() => {
+    const handle = agentAnalyserRef.current;
+    agentAnalyserRef.current = null;
+    if (handle) {
+      void handle.cleanup().catch(() => undefined);
+    }
+  }, []);
+
+  const cleanupMicAnalyser = useCallback(() => {
+    const handle = micAnalyserRef.current;
+    micAnalyserRef.current = null;
+    if (handle) {
+      void handle.cleanup().catch(() => undefined);
+    }
+  }, []);
+
+  const getLiveAudioLevel = useCallback((): number => {
+    const room = roomRef.current;
+    if (agentStateRef.current === "speaking" || isAgentSpeakingRef.current) {
+      const analyserVol = agentAnalyserRef.current?.calculateVolume() ?? 0;
+      let participantVol = 0;
+      if (room) {
+        for (const participant of Array.from(room.remoteParticipants.values())) {
+          if (participant.isAgent && participant.audioLevel > participantVol) {
+            participantVol = participant.audioLevel;
+          }
+        }
+      }
+      return Math.max(analyserVol, participantVol);
+    }
+    if (isMicEnabledRef.current) {
+      const micVol = micAnalyserRef.current?.calculateVolume() ?? 0;
+      const localVol = room?.localParticipant.audioLevel ?? 0;
+      return Math.max(micVol, localVol);
+    }
+    return 0;
+  }, []);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -205,6 +258,8 @@ export function VoiceWorkspace() {
       setIsAgentSpeaking(false);
       setAgentState("listening");
       clearAudioElements();
+      cleanupAgentAnalyser();
+      cleanupMicAnalyser();
       if (!intentionalDisconnectRef.current) {
         scheduleReconnect();
       }
@@ -278,9 +333,23 @@ export function VoiceWorkspace() {
       audioElement.autoplay = true;
       audioElement.setAttribute("aria-label", "NOVA voice response");
       audioContainerRef.current?.appendChild(audioElement);
+      if (isAudioTrack(track)) {
+        cleanupAgentAnalyser();
+        try {
+          agentAnalyserRef.current = createAudioAnalyser(track, {
+            fftSize: 128,
+            smoothingTimeConstant: 0.72,
+          });
+        } catch {
+          // AudioContext may require a user gesture; participant.audioLevel fallback still drives pulse
+        }
+      }
     });
-    room.on(RoomEvent.TrackUnsubscribed, (track) => {
+    room.on(RoomEvent.TrackUnsubscribed, (track, _publication, participant) => {
       track.detach().forEach((element) => element.remove());
+      if (participant?.isAgent && track.kind === Track.Kind.Audio) {
+        cleanupAgentAnalyser();
+      }
     });
     room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
       if (!participant?.isAgent) {
@@ -481,9 +550,28 @@ export function VoiceWorkspace() {
     } finally {
       isConnectingRef.current = false;
     }
-  }, [accessToken, clearAudioElements, scheduleReconnect]);
+  }, [accessToken, cleanupAgentAnalyser, cleanupMicAnalyser, clearAudioElements, scheduleReconnect]);
 
   connectRoomRef.current = connectRoom;
+
+  useEffect(() => {
+    if (status !== "connected" || !isMicEnabled) {
+      cleanupMicAnalyser();
+      return;
+    }
+    const micTrack = roomRef.current?.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
+    if (micTrack && isAudioTrack(micTrack) && !micAnalyserRef.current) {
+      try {
+        micAnalyserRef.current = createAudioAnalyser(micTrack, {
+          cloneTrack: false,
+          fftSize: 128,
+          smoothingTimeConstant: 0.72,
+        });
+      } catch {
+        // Fallback to localParticipant.audioLevel when Web Audio API is constrained
+      }
+    }
+  }, [status, isMicEnabled, cleanupMicAnalyser]);
 
   useEffect(() => {
     if (!accessToken) {
@@ -501,6 +589,8 @@ export function VoiceWorkspace() {
       if (memoryTimerRef.current !== null) {
         clearTimeout(memoryTimerRef.current);
       }
+      cleanupAgentAnalyser();
+      cleanupMicAnalyser();
       const room = roomRef.current;
       roomRef.current = null;
       clearAudioElements();
@@ -508,7 +598,7 @@ export function VoiceWorkspace() {
         void room.disconnect();
       }
     };
-  }, [accessToken, clearAudioElements, clearReconnectTimer, connectRoom]);
+  }, [accessToken, cleanupAgentAnalyser, cleanupMicAnalyser, clearAudioElements, clearReconnectTimer, connectRoom]);
 
   async function toggleMicrophone() {
     const room = roomRef.current;
@@ -528,6 +618,8 @@ export function VoiceWorkspace() {
     if (status === "connected" || status === "connecting") {
       intentionalDisconnectRef.current = true;
       clearReconnectTimer();
+      cleanupAgentAnalyser();
+      cleanupMicAnalyser();
       if (room) {
         await room.disconnect();
       }
@@ -555,22 +647,31 @@ export function VoiceWorkspace() {
   }
 
   if (isAuthLoading) {
-    return <main className="flex min-h-screen items-center justify-center text-sm text-slate-500">Checking your session...</main>;
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#02060c] text-sm text-cyan-200/70">
+        Checking your session...
+      </main>
+    );
   }
 
   if (!user || !accessToken) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-50 px-6 py-12">
-        <div className="rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-panel">
-          <p className="text-sm text-slate-500">Sign in to open the Voice Workspace.</p>
-          <Link href="/login" className="mt-5 inline-flex rounded-xl bg-ink px-5 py-3 text-sm font-semibold text-white">Sign in</Link>
+      <main className="flex min-h-screen items-center justify-center bg-[#02060c] bg-[radial-gradient(ellipse_at_center,rgba(8,145,178,0.16),transparent_60%)] px-6 py-12 text-slate-100">
+        <div className="rounded-3xl border border-cyan-500/20 bg-slate-950/85 p-8 text-center shadow-[0_0_60px_rgba(6,182,212,0.12)] backdrop-blur">
+          <p className="text-sm text-slate-300">Sign in to open the Voice Workspace.</p>
+          <Link
+            href="/login"
+            className="mt-5 inline-flex rounded-xl bg-cyan-500 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400"
+          >
+            Sign in
+          </Link>
         </div>
       </main>
     );
   }
 
   const statusLabel = status === "connected" ? "Connected" : status === "connecting" ? "Connecting" : "Disconnected";
-  const statusColor = status === "connected" ? "bg-emerald-500" : status === "connecting" ? "bg-amber-400" : "bg-slate-400";
+  const statusColor = status === "connected" ? "bg-emerald-400" : status === "connecting" ? "bg-amber-400" : "bg-slate-500";
 
   const lifecycleLabel =
     agentState === "thinking"
@@ -583,26 +684,54 @@ export function VoiceWorkspace() {
     agentState === "thinking"
       ? "bg-amber-400 animate-pulse"
       : agentState === "speaking"
-      ? "bg-indigo-500 animate-pulse"
-      : "bg-emerald-500";
+      ? "bg-cyan-400 animate-pulse"
+      : "bg-emerald-400";
+
+  const orbState = resolveOrbVisualState({
+    voiceStatus: status,
+    agentState,
+    isMicEnabled,
+    isUserSpeaking,
+    isAgentSpeaking,
+    hasError: error !== null,
+  });
+
+  const orbCaption =
+    orbState === "error"
+      ? "Attention Needed"
+      : orbState === "offline"
+      ? "Core Offline"
+      : orbState === "connecting"
+      ? "Establishing Link..."
+      : orbState === "speaking"
+      ? `${activeAgent.displayName} Speaking`
+      : orbState === "processing"
+      ? "Thinking & Routing..."
+      : orbState === "listening"
+      ? isUserSpeaking
+        ? "Voice Detected"
+        : "Listening"
+      : "Standby — Mic Muted";
 
   const badgeStyle = AGENT_BADGE_STYLES[activeAgent.name] || AGENT_BADGE_STYLES.main_assistant;
 
   return (
-    <main className="min-h-screen bg-[radial-gradient(circle_at_top_right,_#ddd6fe,_transparent_35%),#f8fafc] px-6 py-10">
+    <main className="min-h-screen bg-[#02060c] bg-[radial-gradient(ellipse_at_50%_18%,rgba(8,145,178,0.16),transparent_58%)] px-4 py-6 text-slate-100 sm:px-6 sm:py-8">
       <div className="mx-auto max-w-5xl">
-        <header className="flex items-center justify-between">
+        <header className="flex flex-wrap items-center justify-between gap-3">
           <Link href="/" className="flex items-center gap-3">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-ink font-bold text-white">N</span>
-            <span className="font-semibold tracking-tight text-ink">NOVA</span>
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/40 bg-cyan-500/15 font-bold text-cyan-200 shadow-[0_0_20px_rgba(34,211,238,0.2)]">
+              N
+            </span>
+            <span className="font-semibold tracking-tight text-white">NOVA</span>
           </Link>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
             {/* Companion Presence Badge (Task 1) */}
             <div
               className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all ${
                 companionPresence.online
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 shadow-sm"
-                  : "border-slate-200 bg-slate-50 text-slate-500"
+                  ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-300 shadow-sm"
+                  : "border-slate-700/80 bg-slate-900/70 text-slate-400"
               }`}
               title={
                 companionPresence.online
@@ -614,12 +743,12 @@ export function VoiceWorkspace() {
             >
               <span
                 className={`h-2 w-2 rounded-full ${
-                  companionPresence.online ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                  companionPresence.online ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
                 }`}
               />
               <span>{companionPresence.online ? "Companion Online" : "Companion Offline"}</span>
               {companionPresence.online && companionPresence.os && (
-                <span className="text-[10px] font-normal text-emerald-600">({companionPresence.os})</span>
+                <span className="text-[10px] font-normal text-emerald-300/80">({companionPresence.os})</span>
               )}
             </div>
 
@@ -628,34 +757,40 @@ export function VoiceWorkspace() {
               <span>{badgeStyle.icon}</span>
               <span>{activeAgent.displayName}</span>
             </div>
-            <Link href="/knowledge" className="text-sm font-semibold text-slate-500 hover:text-ink">Knowledge</Link>
-            <Link href="/memory" className="text-sm font-semibold text-slate-500 hover:text-ink">Memory</Link>
-            <Link href="/" className="text-sm font-semibold text-slate-500 hover:text-ink">Exit workspace</Link>
+            <Link href="/knowledge" className="text-sm font-semibold text-slate-400 transition hover:text-cyan-300">
+              Knowledge
+            </Link>
+            <Link href="/memory" className="text-sm font-semibold text-slate-400 transition hover:text-cyan-300">
+              Memory
+            </Link>
+            <Link href="/" className="text-sm font-semibold text-slate-400 transition hover:text-cyan-300">
+              Exit workspace
+            </Link>
           </div>
         </header>
 
-        <section className="mt-14 grid gap-8 lg:grid-cols-[1.1fr_0.9fr] lg:items-end">
+        <section className="mt-8 grid gap-6 lg:grid-cols-[1.15fr_0.85fr] lg:items-center">
           <div>
-            <p className="text-sm font-semibold uppercase tracking-[0.24em] text-accent">Multi-Agent Voice Pipeline</p>
-            <h1 className="mt-4 text-4xl font-semibold tracking-tight text-ink sm:text-5xl">Voice Workspace</h1>
-            <p className="mt-4 max-w-xl text-base leading-7 text-slate-600">
+            <p className="text-xs font-semibold uppercase tracking-[0.26em] text-cyan-400">Multi-Agent Voice Pipeline</p>
+            <h1 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-5xl">Voice Workspace</h1>
+            <p className="mt-3 max-w-xl text-sm leading-6 text-slate-300 sm:text-base sm:leading-7">
               Speak naturally into your microphone. NOVA routes your requests to specialized agents (Main Assistant, Research, Coding, and Productivity) with live speech recognition, real-time reasoning, and synthesized voice responses.
             </p>
           </div>
 
-          <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-panel">
+          <div className="rounded-3xl border border-cyan-500/20 bg-slate-950/75 p-5 shadow-[0_0_50px_rgba(6,182,212,0.08)] backdrop-blur sm:p-6">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-500">Room connection</span>
-              <span className="flex items-center gap-2 text-sm font-semibold text-ink">
+              <span className="text-sm font-semibold text-slate-400">Room connection</span>
+              <span className="flex items-center gap-2 text-sm font-semibold text-white">
                 <span className={`h-2.5 w-2.5 rounded-full ${statusColor}`} />
                 {statusLabel}
               </span>
             </div>
 
             {/* Lifecycle Status & Active Agent */}
-            <div className="mt-4 flex items-center justify-between rounded-2xl bg-slate-50 p-3 border border-slate-100">
+            <div className="mt-4 flex items-center justify-between rounded-2xl border border-slate-800/90 bg-slate-900/70 p-3">
               <span className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Agent Status</span>
-              <span className="flex items-center gap-2 text-sm font-semibold text-slate-700">
+              <span className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <span className={`h-2.5 w-2.5 rounded-full ${lifecycleColor}`} />
                 {lifecycleLabel}
               </span>
@@ -672,49 +807,52 @@ export function VoiceWorkspace() {
 
             <button
               onClick={() => void toggleConnection()}
-              className="mt-5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-ink hover:border-slate-300"
+              className="mt-4 w-full rounded-xl border border-slate-700/80 bg-slate-900/80 px-4 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
             >
               {status === "connected" || status === "connecting" ? "Disconnect" : "Reconnect"}
             </button>
           </div>
         </section>
 
-        {/* Live Interaction & Transcript Section */}
-        <section className="mt-8 rounded-3xl border border-slate-200 bg-white p-6 shadow-panel sm:p-8">
+        {/* Centered Holographic Orb Stage & Live Controls */}
+        <section className="mt-6 rounded-3xl border border-cyan-500/20 bg-[#02060c] p-4 shadow-[0_0_80px_rgba(6,182,212,0.12)] sm:p-8">
           <div className="flex flex-col items-center text-center">
-            <div
-              className={`flex h-32 w-32 items-center justify-center rounded-full transition-all duration-300 ${
-                agentState === "speaking"
-                  ? "bg-indigo-100 ring-8 ring-indigo-50"
-                  : agentState === "thinking"
-                  ? "bg-amber-100 ring-8 ring-amber-50"
-                  : isMicEnabled
-                  ? "bg-indigo-50 ring-4 ring-indigo-50"
-                  : "bg-slate-100"
-              }`}
-            >
-              <span className={`text-4xl ${isMicEnabled ? "text-accent" : "text-slate-400"}`}>
-                {agentState === "thinking" ? "⏳" : agentState === "speaking" ? "🔊" : isMicEnabled ? "🎙️" : "🔇"}
-              </span>
+            <div className="relative flex w-full flex-col items-center justify-center overflow-hidden rounded-2xl bg-[#02060c]">
+              <HologramOrb
+                voiceStatus={status}
+                agentState={agentState}
+                isMicEnabled={isMicEnabled}
+                isUserSpeaking={isUserSpeaking}
+                isAgentSpeaking={isAgentSpeaking}
+                hasError={error !== null}
+                getAudioLevel={getLiveAudioLevel}
+                className="h-[300px] w-full max-w-3xl sm:h-[380px] lg:h-[420px]"
+              />
+              <p className="pointer-events-none relative -mt-7 mb-2 rounded-full border border-cyan-500/20 bg-slate-950/70 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.22em] text-cyan-200/85 backdrop-blur">
+                {orbCaption}
+              </p>
             </div>
 
-            <div className="mt-5 flex items-center gap-3">
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               <button
                 onClick={() => void toggleMicrophone()}
                 disabled={status !== "connected"}
-                className="rounded-xl bg-ink px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-5 py-2.5 text-sm font-semibold text-cyan-100 shadow-[0_0_24px_rgba(34,211,238,0.18)] transition hover:border-cyan-300/70 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {isMicEnabled ? "Mute microphone" : "Unmute microphone"}
               </button>
               {!canPlayAudio && status === "connected" && (
-                <button onClick={() => void enableAudio()} className="text-sm font-semibold text-accent hover:text-indigo-700">
+                <button
+                  onClick={() => void enableAudio()}
+                  className="rounded-xl border border-cyan-500/30 bg-slate-900/80 px-4 py-2.5 text-sm font-semibold text-cyan-300 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                >
                   Click to enable audio
                 </button>
               )}
             </div>
 
             {error && (
-              <p className="mt-4 max-w-xl rounded-xl bg-red-50 px-4 py-2.5 text-sm text-red-700 border border-red-200">
+              <p className="mt-4 max-w-xl rounded-xl border border-amber-400/30 bg-amber-950/40 px-4 py-2.5 text-sm text-amber-200 backdrop-blur">
                 {error}
               </p>
             )}
@@ -724,12 +862,12 @@ export function VoiceWorkspace() {
               <div
                 className={`mt-6 w-full max-w-xl rounded-2xl border p-4 text-left transition-all duration-300 ${
                   activeToolCall.status === "running"
-                    ? "border-amber-200 bg-amber-50/70 text-amber-900"
+                    ? "border-amber-400/30 bg-amber-950/35 text-amber-100"
                     : activeToolCall.status === "confirmation_required"
-                    ? "border-orange-200 bg-orange-50/70 text-orange-900"
+                    ? "border-orange-400/35 bg-orange-950/40 text-orange-100"
                     : activeToolCall.status === "completed"
-                    ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
-                    : "border-red-200 bg-red-50/70 text-red-900"
+                    ? "border-emerald-400/30 bg-emerald-950/35 text-emerald-100"
+                    : "border-rose-400/30 bg-rose-950/35 text-rose-100"
                 }`}
               >
                 <div className="flex items-center justify-between">
@@ -768,10 +906,10 @@ export function VoiceWorkspace() {
               <div
                 className={`mt-4 w-full max-w-xl rounded-2xl border p-4 text-left transition-all duration-300 ${
                   memoryNotification.type === "proposal"
-                    ? "border-amber-200 bg-amber-50 text-amber-900"
+                    ? "border-amber-400/30 bg-amber-950/35 text-amber-100"
                     : memoryNotification.type === "saved"
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                    : "border-blue-200 bg-blue-50 text-blue-900"
+                    ? "border-emerald-400/30 bg-emerald-950/35 text-emerald-100"
+                    : "border-cyan-400/30 bg-cyan-950/35 text-cyan-100"
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -796,17 +934,17 @@ export function VoiceWorkspace() {
 
             {/* Tool Confirmation Dialog (HITL — Part 8) */}
             {toolConfirmation && (
-              <div className="mt-4 w-full max-w-xl rounded-2xl border-2 border-amber-400 bg-amber-50 p-5 text-left shadow-lg transition-all duration-300">
+              <div className="mt-4 w-full max-w-xl rounded-2xl border-2 border-amber-400/50 bg-amber-950/55 p-5 text-left shadow-lg backdrop-blur transition-all duration-300">
                 <div className="flex items-start gap-3">
                   <span className="mt-0.5 text-2xl">⚠️</span>
                   <div className="flex-1">
-                    <h4 className="text-sm font-bold text-amber-900">Action Requires Approval</h4>
-                    <p className="mt-1 text-sm text-amber-800">
+                    <h4 className="text-sm font-bold text-amber-200">Action Requires Approval</h4>
+                    <p className="mt-1 text-sm text-amber-100">
                       <span className="font-mono font-semibold">{toolConfirmation.toolName}</span>
                       {" wants to execute."}
                     </p>
-                    <p className="mt-2 text-xs text-amber-700">{toolConfirmation.prompt}</p>
-                    <p className="mt-3 text-xs text-amber-600 italic">
+                    <p className="mt-2 text-xs text-amber-200/80">{toolConfirmation.prompt}</p>
+                    <p className="mt-3 text-xs italic text-amber-300/80">
                       Say &quot;yes&quot; or &quot;no&quot; to respond by voice, or use the buttons below.
                     </p>
                     <div className="mt-3 flex items-center gap-2">
@@ -835,10 +973,10 @@ export function VoiceWorkspace() {
               <div
                 className={`mt-4 w-full max-w-xl rounded-2xl border p-4 text-left transition-all duration-300 ${
                   confirmationResult.outcome === "confirmed"
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                    ? "border-emerald-400/30 bg-emerald-950/35 text-emerald-100"
                     : confirmationResult.outcome === "declined"
-                    ? "border-red-200 bg-red-50 text-red-900"
-                    : "border-slate-200 bg-slate-50 text-slate-700"
+                    ? "border-rose-400/30 bg-rose-950/35 text-rose-100"
+                    : "border-slate-700 bg-slate-900/70 text-slate-300"
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -863,23 +1001,23 @@ export function VoiceWorkspace() {
 
             {/* Wake Word Ignored Hint (Task 5) */}
             {wakeWordNotice && (
-              <div className="mt-4 w-full max-w-xl rounded-2xl border border-amber-300 bg-amber-50/90 p-4 text-left shadow-sm transition-all duration-300 flex items-start justify-between">
+              <div className="mt-4 flex w-full max-w-xl items-start justify-between rounded-2xl border border-amber-400/35 bg-amber-950/40 p-4 text-left shadow-sm transition-all duration-300">
                 <div>
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 uppercase tracking-wider">
+                  <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-300">
                     <span>👂</span>
                     <span>Wake Word Required</span>
                   </div>
-                  <p className="mt-1 text-xs text-amber-800">
+                  <p className="mt-1 text-xs text-amber-100">
                     Spoken turn ignored because it did not start with &quot;{wakeWordNotice.wakeWord}&quot;.
                   </p>
-                  <p className="mt-1 text-[11px] text-amber-700 italic">
+                  <p className="mt-1 text-[11px] italic text-amber-200/80">
                     Say &quot;{wakeWordNotice.wakeWord} {wakeWordNotice.transcript}&quot; or adjust wake-word in Settings.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setWakeWordNotice(null)}
-                  className="rounded-lg p-1 text-xs font-semibold text-amber-700 hover:bg-amber-100"
+                  className="rounded-lg p-1 text-xs font-semibold text-amber-200 hover:bg-amber-900/50"
                 >
                   ✕
                 </button>
@@ -899,16 +1037,16 @@ export function VoiceWorkspace() {
                   return (
                     <div
                       key={action.id}
-                      className={`rounded-2xl border p-4 text-left transition-all duration-300 shadow-sm ${
+                      className={`rounded-2xl border p-4 text-left shadow-sm transition-all duration-300 ${
                         isOpened
-                          ? "border-emerald-200 bg-emerald-50/80 text-emerald-950"
+                          ? "border-emerald-400/30 bg-emerald-950/35 text-emerald-100"
                           : isAwaiting
-                          ? "border-amber-300 bg-amber-50/90 text-amber-950 ring-2 ring-amber-200"
+                          ? "border-amber-400/40 bg-amber-950/45 text-amber-100 ring-2 ring-amber-400/20"
                           : isOffline
-                          ? "border-orange-200 bg-orange-50/80 text-orange-950"
+                          ? "border-orange-400/30 bg-orange-950/35 text-orange-100"
                           : isDenied || isFailed
-                          ? "border-rose-200 bg-rose-50/80 text-rose-950"
-                          : "border-indigo-200 bg-indigo-50/80 text-indigo-950"
+                          ? "border-rose-400/30 bg-rose-950/35 text-rose-100"
+                          : "border-cyan-400/30 bg-cyan-950/35 text-cyan-100"
                       }`}
                     >
                       <div className="flex items-center justify-between">
@@ -926,50 +1064,50 @@ export function VoiceWorkspace() {
                               ? "❌"
                               : "⏳"}
                           </span>
-                          <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                          <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
                             JARVIS Action
                           </span>
                         </div>
                         <span
                           className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider ${
                             isOpened
-                              ? "bg-emerald-100 text-emerald-800"
+                              ? "bg-emerald-500/20 text-emerald-300"
                               : isAwaiting
-                              ? "bg-amber-100 text-amber-800 animate-pulse"
+                              ? "bg-amber-500/20 text-amber-300 animate-pulse"
                               : isOffline
-                              ? "bg-orange-100 text-orange-800"
+                              ? "bg-orange-500/20 text-orange-300"
                               : isDenied
-                              ? "bg-rose-100 text-rose-800"
+                              ? "bg-rose-500/20 text-rose-300"
                               : isFailed
-                              ? "bg-red-100 text-red-800"
-                              : "bg-indigo-100 text-indigo-800"
+                              ? "bg-red-500/20 text-red-300"
+                              : "bg-cyan-500/20 text-cyan-300"
                           }`}
                         >
                           {action.status.replace("_", " ")}
                         </span>
                       </div>
 
-                      <p className="mt-2 text-sm font-semibold text-slate-900">
+                      <p className="mt-2 text-sm font-semibold text-white">
                         {action.label || `${action.action}: ${action.target}`}
                       </p>
 
                       {action.error && (
-                        <p className="mt-1 text-xs text-rose-700">{action.error}</p>
+                        <p className="mt-1 text-xs text-rose-300">{action.error}</p>
                       )}
 
                       {/* Offline Browser Fallback Card (Task 3) */}
                       {isOffline && (
-                        <div className="mt-3 rounded-xl border border-orange-200 bg-white p-3 text-xs">
+                        <div className="mt-3 rounded-xl border border-orange-400/25 bg-slate-950/70 p-3 text-xs">
                           {action.input_params?.url ? (
                             <div>
-                              <p className="text-slate-600 mb-2">
+                              <p className="mb-2 text-slate-300">
                                 Desktop companion is offline. You can open the allow-listed site directly in your browser:
                               </p>
                               <a
                                 href={String(action.input_params.url)}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-cyan-500 focus:outline-none focus:ring-2 focus:ring-cyan-400"
                               >
                                 <span>Open {action.target || "Site"}</span>
                                 <span>↗</span>
@@ -977,12 +1115,12 @@ export function VoiceWorkspace() {
                             </div>
                           ) : (
                             <div>
-                              <p className="text-slate-600">
+                              <p className="text-slate-300">
                                 Local companion required to launch desktop applications ({action.target}).
                               </p>
                               <Link
                                 href="/settings#desktop-companion"
-                                className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800"
+                                className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-cyan-300 hover:text-cyan-200"
                               >
                                 View Companion Setup Instructions →
                               </Link>
@@ -1018,32 +1156,32 @@ export function VoiceWorkspace() {
           </div>
 
           {/* Live Transcripts */}
-          <div className="mt-8 grid gap-4 border-t border-slate-100 pt-6 sm:grid-cols-2">
+          <div className="mt-8 grid gap-4 border-t border-slate-800/80 pt-6 sm:grid-cols-2">
             {/* User Transcript Card */}
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-5">
+            <div className="rounded-2xl border border-slate-800 bg-slate-950/75 p-5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">Your Speech</span>
-                <span className="text-xs text-slate-400">Microphone</span>
+                <span className="text-xs text-slate-500">Microphone</span>
               </div>
-              <p className="mt-3 text-sm leading-relaxed text-slate-700">
-                {userTranscript || <span className="italic text-slate-400">Say something to NOVA...</span>}
+              <p className="mt-3 text-sm leading-relaxed text-slate-200">
+                {userTranscript || <span className="italic text-slate-500">Say something to NOVA...</span>}
               </p>
             </div>
 
             {/* Agent Transcript Card */}
-            <div className="rounded-2xl border border-indigo-100 bg-indigo-50/40 p-5">
+            <div className="rounded-2xl border border-cyan-500/20 bg-slate-950/85 p-5">
               <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.16em] text-indigo-600">
+                <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.16em] text-cyan-300">
                   <span>{badgeStyle.icon}</span>
                   <span>{activeAgent.displayName}</span>
                 </span>
-                <span className="text-xs font-medium text-indigo-400">
+                <span className="text-xs font-medium text-cyan-400/80">
                   {agentState === "thinking" ? "Thinking..." : agentState === "speaking" ? "Speaking" : "Response"}
                 </span>
               </div>
-              <p className="mt-3 text-sm leading-relaxed text-slate-800">
+              <p className="mt-3 text-sm leading-relaxed text-slate-100">
                 {agentTranscript || lastAcknowledgement || (
-                  <span className="italic text-slate-400">Waiting for response...</span>
+                  <span className="italic text-slate-500">Waiting for response...</span>
                 )}
               </p>
             </div>
@@ -1051,7 +1189,7 @@ export function VoiceWorkspace() {
 
           {/* Quick Desktop Command Chips (Task 3) */}
           <div className="mt-6 flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 mr-1">Quick:</span>
+            <span className="mr-1 text-xs font-semibold uppercase tracking-wider text-slate-400">Quick:</span>
             {[
               { label: "Open Notepad", cmd: "open notepad" },
               { label: "Open VS Code", cmd: "open vs code" },
@@ -1064,7 +1202,7 @@ export function VoiceWorkspace() {
                 type="button"
                 onClick={() => void sendTypedText(chip.cmd)}
                 disabled={status !== "connected" || isSendingTyped}
-                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 shadow-sm transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-900/75 px-3 py-1 text-xs font-medium text-slate-200 shadow-sm transition hover:border-cyan-400/60 hover:bg-cyan-500/15 hover:text-cyan-200 focus:outline-none focus:ring-2 focus:ring-cyan-400 focus:ring-offset-1 focus:ring-offset-[#02060c] disabled:cursor-not-allowed disabled:opacity-40"
                 aria-label={`Execute: ${chip.label}`}
               >
                 <span>⚡</span>
@@ -1079,7 +1217,7 @@ export function VoiceWorkspace() {
               e.preventDefault();
               void sendTypedText(typedInput);
             }}
-            className="mt-6 flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-100"
+            className="mt-6 flex items-center gap-3 rounded-2xl border border-slate-700/80 bg-slate-950/90 p-2 shadow-sm focus-within:border-cyan-400/70 focus-within:ring-2 focus-within:ring-cyan-500/20"
           >
             <input
               type="text"
@@ -1091,12 +1229,12 @@ export function VoiceWorkspace() {
                   : "Connect to NOVA voice workspace to send messages..."
               }
               disabled={status !== "connected" || isSendingTyped}
-              className="flex-1 bg-transparent px-3 py-1.5 text-sm text-slate-800 placeholder-slate-400 focus:outline-none disabled:text-slate-400"
+              className="flex-1 bg-transparent px-3 py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none disabled:text-slate-600"
             />
             <button
               type="submit"
               disabled={status !== "connected" || !typedInput.trim() || isSendingTyped}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
             >
               <span>Send</span>
               <span>↵</span>
@@ -1113,11 +1251,11 @@ function ActivityIndicator({ active, label, stateText }: { active: boolean; labe
   return (
     <div
       className={`rounded-2xl border px-3 py-3 text-center transition ${
-        active ? "border-accent bg-indigo-50" : "border-slate-100 bg-slate-50"
+        active ? "border-cyan-400/50 bg-cyan-500/10" : "border-slate-800/90 bg-slate-900/60"
       }`}
     >
-      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400 truncate">{label}</p>
-      <p className={`mt-1 text-sm font-semibold ${active ? "text-accent" : "text-slate-500"}`}>{stateText}</p>
+      <p className="truncate text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">{label}</p>
+      <p className={`mt-1 text-sm font-semibold ${active ? "text-cyan-300" : "text-slate-300"}`}>{stateText}</p>
     </div>
   );
 }

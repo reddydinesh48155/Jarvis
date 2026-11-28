@@ -71,6 +71,35 @@ def test_validator_rejects_unsafe_production_configs():
     errors = validate_production_config(s4)
     assert any("dimension is 1536" in e for e in errors)
 
+    # 5. Allows empty CSRF_SECRET_KEY in development, rejects empty/short/weak in production
+    s_dev = Settings(
+        _env_file=None,
+        app_env="development",
+        environment="development",
+        jwt_secret_key="a" * 40,
+        csrf_secret_key="",
+    )
+    assert s_dev.csrf_secret_key == ""
+    assert validate_production_config(s_dev) == []
+
+    for bad_csrf, expected in [
+        ("", "requires CSRF_SECRET_KEY to be set"),
+        ("short-key", "at least 16 characters"),
+        ("csrf-secret", "known insecure"),
+    ]:
+        s_bad_csrf = Settings(
+            app_env="production",
+            environment="production",
+            jwt_secret_key="a" * 40,
+            frontend_origin="https://nova.example.com",
+            secure_cookies=True,
+            database_url="postgresql+asyncpg://user:pass@db.example.com/nova",
+            rag_embedding_dimension=768,
+            csrf_secret_key=bad_csrf,
+        )
+        csrf_errors = validate_production_config(s_bad_csrf)
+        assert any(expected in e for e in csrf_errors)
+
 
 def test_no_first_user_admin_in_production(client, monkeypatch):
     """In production, first user must NOT be promoted to admin automatically."""
@@ -301,5 +330,38 @@ async def test_ratelimit_redis_path_and_fallback():
     assert fallback_allowed1 is True
     assert fallback_allowed2 is True
     assert fallback_allowed3 is False
+
+
+@pytest.mark.asyncio
+async def test_ratelimit_health_bypass_and_fixed_window_ttl(client):
+    """Health probes bypass rate limiting and Redis TTL is only set once per window."""
+    import fakeredis.aioredis as fake_aioredis
+    from app.core.config import settings
+    from app.middleware.security import RateLimitMiddleware
+
+    class DummyApp:
+        pass
+
+    middleware = RateLimitMiddleware(DummyApp())
+    fake_client = fake_aioredis.FakeRedis(decode_responses=True)
+    middleware._redis_client = fake_client
+
+    # First call sets TTL; second call must not reset a shortened TTL
+    assert await middleware._check_rate_async("api", "10.0.0.9", 5, [], window=60.0) is True
+    await fake_client.expire("ratelimit:api:10.0.0.9", 15)
+    assert await middleware._check_rate_async("api", "10.0.0.9", 5, [], window=60.0) is True
+    ttl_after = await fake_client.ttl("ratelimit:api:10.0.0.9")
+    assert 0 < ttl_after <= 15
+
+    # Health endpoints remain accessible even if API limit is set to 1
+    orig_limit = settings.rate_limit_api_per_minute
+    settings.rate_limit_api_per_minute = 1
+    try:
+        for _ in range(5):
+            assert client.get("/health").status_code == 200
+            assert client.get("/health/live").status_code == 200
+            assert client.get("/health/ready").status_code == 200
+    finally:
+        settings.rate_limit_api_per_minute = orig_limit
 
 

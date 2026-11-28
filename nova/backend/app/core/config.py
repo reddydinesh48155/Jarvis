@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     registration_mode: str = "open"  # open, invite, closed
     account_lockout_max_attempts: int = Field(default=5, ge=1, le=50)
     account_lockout_duration_minutes: int = Field(default=15, ge=1, le=1440)
-    csrf_secret_key: str = Field(default="", min_length=16)
+    csrf_secret_key: str = ""
     password_hash_rounds: int = Field(default=12, ge=12, le=31)
     redis_url: str = ""
 

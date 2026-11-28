@@ -1,22 +1,11 @@
 import { withSentryConfig } from "@sentry/nextjs/config";
 
 /** @type {import('next').NextConfig} */
-const backendUrl =
-  process.env.BACKEND_INTERNAL_URL ||
-  process.env.BACKEND_URL ||
-  "http://localhost:8000";
-
+// /api/backend/* is handled dynamically at runtime by app/api/backend/[...path]/route.ts
+// so BACKEND_INTERNAL_URL and Set-Cookie Path=/ rewriting are not frozen at build time.
 const nextConfig = {
   reactStrictMode: true,
   output: "standalone",
-  async rewrites() {
-    return [
-      {
-        source: "/api/backend/:path*",
-        destination: `${backendUrl}/:path*`,
-      },
-    ];
-  },
 };
 
 export default withSentryConfig(nextConfig, {

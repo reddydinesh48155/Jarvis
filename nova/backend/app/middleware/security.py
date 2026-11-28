@@ -77,9 +77,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 key = f"ratelimit:{endpoint_type}:{client_ip}"
                 pipe = self._redis_client.pipeline()
                 pipe.incr(key)
-                pipe.expire(key, int(window))
+                pipe.ttl(key)
                 results = await pipe.execute()
-                count = results[0]
+                count, ttl = int(results[0]), int(results[1])
+                if ttl < 0:
+                    await self._redis_client.expire(key, int(window))
                 return count <= limit
             except Exception as exc:
                 logger.debug("Redis rate limiter error: %s; falling back to in-memory", exc)
@@ -100,6 +102,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable) -> Response:  # type: ignore[type-arg]
         client_ip = request.client.host if request.client else "unknown"
         path = request.url.path
+
+        # Never rate-limit orchestrator liveness/readiness probes.
+        if path == "/health" or path.startswith("/health/"):
+            return await call_next(request)
 
         if path.startswith("/auth/"):
             allowed = await self._check_rate_async(

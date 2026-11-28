@@ -42,7 +42,7 @@ async function handleProxy(
   const backendBase =
     process.env.BACKEND_INTERNAL_URL ||
     process.env.BACKEND_URL ||
-    "http://backend:8000";
+    "http://localhost:8000";
   const subpath = (params.path || []).join("/");
   const targetUrl = new URL(`/${subpath}`, backendBase);
   targetUrl.search = request.nextUrl.search;
@@ -66,7 +66,9 @@ async function handleProxy(
     resHeaders.delete("content-length");
     resHeaders.delete("set-cookie");
 
-    const response = new NextResponse(res.body, {
+    // 204/205/304 responses must not carry a body stream in NextResponse
+    const responseBody = [204, 205, 304].includes(res.status) ? null : res.body;
+    const response = new NextResponse(responseBody, {
       status: res.status,
       statusText: res.statusText,
       headers: resHeaders,

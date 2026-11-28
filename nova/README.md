@@ -234,7 +234,7 @@ See [`.env.example`](.env.example) (local Ollama/Whisper) and [`.env.hosted.exam
 | `DATABASE_URL` | SQLAlchemy async connection string | ✓ |
 | `REDIS_URL` | Redis URL for distributed rate limiting (in-memory fallback if unset) | optional (`redis://redis:6379/0` in hosted compose) |
 | `JWT_SECRET_KEY` | ≥32 char random secret for JWT signing | ✓ |
-| `CSRF_SECRET_KEY` | ≥16 char secret for CSRF validation (enforced by `Settings` and production validator) | ✓ (≥16 chars) |
+| `CSRF_SECRET_KEY` | ≥16 char secret for CSRF validation (optional in dev; enforced in production validator) | `""` (required in production) |
 | `PASSWORD_HASH_ROUNDS` | Bcrypt cost factor (min `12`) | `12` |
 | `SECURE_COOKIES` | Mark refresh & CSRF cookies `Secure` (set `true` behind HTTPS) | `false` |
 | `COOKIE_SAMESITE` | Cookie `SameSite` policy | `lax` |
