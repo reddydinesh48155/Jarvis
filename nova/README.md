@@ -266,7 +266,7 @@ See [`.env.example`](.env.example) (local Ollama/Whisper) and [`.env.hosted.exam
 | `GROQ_API_KEY` | Groq API key for hosted LLM & Whisper STT | optional (required if `groq` in chains) |
 | `GROQ_LLM_MODEL` / `GROQ_STT_MODEL` | Groq LLM & STT model IDs | `qwen/qwen3.8-27b` / `whisper-large-v3-turbo` |
 | `GEMINI_API_KEY` | Google Gemini API key for fallback LLM & embeddings | optional (required if `gemini` in chains) |
-| `GEMINI_LLM_MODEL` / `GEMINI_EMBEDDING_MODEL` | Gemini LLM & embedding model IDs | `gemini-3-flash-preview` / `gemini-embedding-2` |
+| `GEMINI_LLM_MODEL` / `GEMINI_EMBEDDING_MODEL` | Gemini LLM & embedding model IDs | `gemini-3.5-flash-lite` / `gemini-embedding-2` |
 | `DEEPGRAM_API_KEY` | Deepgram API key for optional STT & TTS | optional |
 | `DEEPGRAM_STT_MODEL` / `DEEPGRAM_TTS_MODEL` | Deepgram STT & Aura TTS models | `nova-3` / `aura-asteria-en` |
 | `LLM_PROVIDERS` / `STT_PROVIDERS` / `TTS_PROVIDERS` / `EMBEDDING_PROVIDERS` | Comma-separated provider failover priority | `groq,gemini,ollama` / `groq,deepgram,whisper` / `piper,deepgram` / `gemini,ollama,hash` |

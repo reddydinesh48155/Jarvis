@@ -60,10 +60,16 @@ async def smoke_groq_llm() -> None:
 
     provider = GroqLLM()
     start = time.perf_counter()
+    ttft_ms: float | None = None
+    chunks: list[str] = []
     try:
-        reply = await provider.generate_response([ChatMessage(role="user", content="Ping")])
+        async for tok in provider.stream_response([ChatMessage(role="user", content="Ping")]):
+            if ttft_ms is None and tok:
+                ttft_ms = (time.perf_counter() - start) * 1000.0
+            chunks.append(tok)
         ms = (time.perf_counter() - start) * 1000.0
-        print(f"[+] Groq LLM ({provider.model}): PASS ({ms:.1f}ms) -> {reply[:40]}...")
+        reply = "".join(chunks).strip()
+        print(f"[+] Groq LLM ({provider.model}): PASS (ttft={ttft_ms or ms:.1f}ms, total={ms:.1f}ms) -> {reply[:40]}...")
     except Exception as exc:
         ms = (time.perf_counter() - start) * 1000.0
         print(f"[!] Groq LLM FAIL ({ms:.1f}ms): {exc}")
@@ -95,10 +101,16 @@ async def smoke_gemini_llm() -> None:
 
     provider = GeminiLLM()
     start = time.perf_counter()
+    ttft_ms: float | None = None
+    chunks: list[str] = []
     try:
-        reply = await provider.generate_response([ChatMessage(role="user", content="Ping")])
+        async for tok in provider.stream_response([ChatMessage(role="user", content="Ping")]):
+            if ttft_ms is None and tok:
+                ttft_ms = (time.perf_counter() - start) * 1000.0
+            chunks.append(tok)
         ms = (time.perf_counter() - start) * 1000.0
-        print(f"[+] Gemini LLM ({provider.model}): PASS ({ms:.1f}ms) -> {reply[:40]}...")
+        reply = "".join(chunks).strip()
+        print(f"[+] Gemini LLM ({provider.model}): PASS (ttft={ttft_ms or ms:.1f}ms, total={ms:.1f}ms) -> {reply[:40]}...")
     except Exception as exc:
         ms = (time.perf_counter() - start) * 1000.0
         print(f"[!] Gemini LLM FAIL ({ms:.1f}ms): {exc}")

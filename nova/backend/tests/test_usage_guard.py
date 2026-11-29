@@ -61,6 +61,25 @@ async def test_admin_is_exempt_from_caps(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_db_admin_user_exempt_without_flag(db_session, monkeypatch):
+    guard = UsageGuardService()
+    admin_user = User(
+        email="real_admin@example.com",
+        hashed_password="hashed-password",
+        role="admin",
+    )
+    db_session.add(admin_user)
+    await db_session.commit()
+    await db_session.refresh(admin_user)
+
+    monkeypatch.setattr(settings, "daily_llm_turns_per_user", 1)
+
+    # Even without passing is_admin=True, DB role="admin" is exempt
+    for _ in range(3):
+        await guard.check_and_increment(db_session, user_id=admin_user.id, llm_turns=1)
+
+
+@pytest.mark.asyncio
 async def test_global_daily_voice_seconds_cap(db_session, monkeypatch):
     guard = UsageGuardService()
     monkeypatch.setattr(settings, "daily_global_voice_seconds", 60)

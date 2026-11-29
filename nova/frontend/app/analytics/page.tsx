@@ -71,6 +71,7 @@ export default function AnalyticsPage() {
   const maxLatency = overview
     ? Math.max(
         overview.avg_latencies.stt,
+        overview.avg_latencies.llm_ttft ?? 0,
         overview.avg_latencies.llm,
         overview.avg_latencies.tts,
         overview.avg_latencies.tool,
@@ -157,7 +158,8 @@ export default function AnalyticsPage() {
               <div className="space-y-4">
                 {[
                   { label: "Speech-to-Text (STT)", val: overview?.avg_latencies.stt ?? 0, color: "bg-blue-500" },
-                  { label: "LLM Reasoning", val: overview?.avg_latencies.llm ?? 0, color: "bg-indigo-500" },
+                  { label: "LLM First Token (TTFT)", val: overview?.avg_latencies.llm_ttft ?? 0, color: "bg-cyan-500" },
+                  { label: "LLM Completion Total", val: overview?.avg_latencies.llm ?? 0, color: "bg-indigo-500" },
                   { label: "Tool Execution", val: overview?.avg_latencies.tool ?? 0, color: "bg-amber-500" },
                   { label: "Text-to-Speech (TTS)", val: overview?.avg_latencies.tts ?? 0, color: "bg-emerald-500" },
                 ].map((item) => {
@@ -178,6 +180,88 @@ export default function AnalyticsPage() {
                   );
                 })}
               </div>
+            </div>
+
+            {/* Provider Routing & Recent Turns */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-panel">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-semibold text-ink">Active Provider Routing &amp; Recent Turns</h2>
+                  <p className="text-xs text-slate-400">
+                    Stage-by-stage provider counts (including automatic failovers) and per-turn latencies
+                  </p>
+                </div>
+              </div>
+
+              <div className="mb-6 grid gap-4 sm:grid-cols-3">
+                {(["stt", "llm", "tts"] as const).map((stage) => {
+                  const counts = overview?.provider_breakdown?.[stage] ?? {};
+                  const entries = Object.entries(counts);
+                  return (
+                    <div key={stage} className="rounded-xl border border-slate-100 bg-slate-50/70 p-4">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        {stage.toUpperCase()} Providers
+                      </span>
+                      {entries.length === 0 ? (
+                        <p className="mt-2 text-xs text-slate-400">No provider telemetry recorded yet</p>
+                      ) : (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {entries.map(([prov, count]) => (
+                            <span
+                              key={prov}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-white px-2.5 py-1 text-xs font-medium text-ink shadow-sm ring-1 ring-slate-200"
+                            >
+                              <span className="font-mono">{prov}</span>
+                              <span className="rounded-full bg-indigo-50 px-1.5 text-[11px] font-semibold text-indigo-700">
+                                {count}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {overview?.recent_turns && overview.recent_turns.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-100 font-semibold uppercase text-slate-400">
+                      <tr>
+                        <th className="pb-2">Agent</th>
+                        <th className="pb-2">STT</th>
+                        <th className="pb-2">LLM</th>
+                        <th className="pb-2 text-right">LLM TTFT</th>
+                        <th className="pb-2">TTS</th>
+                        <th className="pb-2 text-right">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-50 text-slate-600">
+                      {overview.recent_turns.map((turn, idx) => (
+                        <tr key={`${turn.session_id ?? "turn"}-${idx}`} className="hover:bg-slate-50/50">
+                          <td className="py-2 font-medium text-ink">{turn.agent_name}</td>
+                          <td className="py-2 font-mono">
+                            {turn.stt_provider ?? "-"}
+                            {turn.stt_latency_ms != null ? ` (${turn.stt_latency_ms.toFixed(0)}ms)` : ""}
+                          </td>
+                          <td className="py-2 font-mono">{turn.llm_provider ?? "-"}</td>
+                          <td className="py-2 text-right font-mono">
+                            {turn.llm_ttft_ms != null ? `${turn.llm_ttft_ms.toFixed(0)} ms` : "-"}
+                          </td>
+                          <td className="py-2 font-mono">
+                            {turn.tts_provider ?? "-"}
+                            {turn.tts_latency_ms != null ? ` (${turn.tts_latency_ms.toFixed(0)}ms)` : ""}
+                          </td>
+                          <td className="py-2 text-right font-mono text-ink">
+                            {turn.total_turn_latency_ms.toFixed(0)} ms
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             {/* Two Column Grid: Agents Breakdown & Tool Execution Metrics */}

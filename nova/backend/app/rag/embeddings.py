@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.voice.providers.base import sanitize_httpx_error
 
 logger = logging.getLogger("nova.rag.embeddings")
 
@@ -166,7 +167,11 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         if not self.is_configured:
             raise RuntimeError("Gemini API key is not configured")
 
-        url = f"{self.base_url}/models/{self.model}:batchEmbedContents?key={self.api_key}"
+        url = f"{self.base_url}/models/{self.model}:batchEmbedContents"
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
         requests_payload = [
             {
                 "model": f"models/{self.model}",
@@ -179,7 +184,7 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload)
+                response = await client.post(url, headers=headers, json=payload)
                 if response.status_code == 429:
                     raise RuntimeError("Gemini embedding rate limit exceeded (429)")
                 response.raise_for_status()
@@ -188,7 +193,11 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
                 vectors = [item.get("values", []) for item in raw_embeddings]
                 return self._validate(vectors, len(texts))
         except Exception as exc:
-            raise RuntimeError(f"Gemini embedding failed: {exc}") from exc
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(
+                f"Gemini embedding failed: {sanitize_httpx_error(exc, self.api_key)}"
+            ) from exc
 
 
 class FallbackEmbeddingProvider(EmbeddingProvider):

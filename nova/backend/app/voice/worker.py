@@ -212,89 +212,97 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Initialize providers and pipeline
     stt_provider, llm_provider, tts_provider = create_default_providers()
-    registry = create_default_registry()
-    router = AgentRouter(registry=registry, llm=llm_provider)
-    pipeline = VoicePipeline(
-        stt=stt_provider,
-        llm=llm_provider,
-        tts=tts_provider,
-        router=router,
-        on_event=publish_event,
-        on_audio_chunk=play_audio_chunk,
-        user_id=_livekit_identity_to_user_id(participant.identity),
-        session_id=ctx.room.name,
-    )
-
-    # Inject DesktopBridge so fast-path and desktop tools can reach the companion.
-    user_id_str = _livekit_identity_to_user_id(participant.identity)
-    if user_id_str:
-        bridge = DesktopBridge(room=ctx.room, user_id=user_id_str)
-        pipeline.context.metadata["desktop_bridge"] = bridge
-
-    session_start_time = time.monotonic()
-    last_activity_time = time.monotonic()
-
-    @ctx.room.on("data_received")
-    def on_data_received(data_packet: rtc.DataPacket) -> None:
-        nonlocal last_activity_time
-        last_activity_time = time.monotonic()
-        try:
-            raw_text = data_packet.data.decode("utf-8")
-            payload = json.loads(raw_text)
-            if payload.get("type") == "user_chat" and payload.get("text"):
-                text = str(payload["text"])
-                logger.info("received typed input via data channel: %s", text[:60])
-                asyncio.create_task(pipeline.process_text_turn(text))
-        except Exception:
-            logger.warning("failed to process incoming room data packet")
-
-    async def session_watchdog() -> None:
-        """Enforces idle timeout and maximum session length to conserve LiveKit minutes."""
-        while True:
-            await asyncio.sleep(5)
-            now = time.monotonic()
-            if settings.livekit_max_session_seconds > 0 and (now - session_start_time) > settings.livekit_max_session_seconds:
-                logger.warning(
-                    "LiveKit room %s exceeded MAX session duration (%ds); disconnecting.",
-                    ctx.room.name,
-                    settings.livekit_max_session_seconds,
-                )
-                try:
-                    await publish_event({
-                        "type": "session_terminated",
-                        "reason": "max_session_duration_exceeded",
-                        "limit_seconds": settings.livekit_max_session_seconds,
-                    })
-                    await ctx.room.disconnect()
-                except Exception:
-                    pass
-                break
-
-            if settings.livekit_idle_timeout_seconds > 0 and (now - last_activity_time) > settings.livekit_idle_timeout_seconds:
-                logger.warning(
-                    "LiveKit room %s reached IDLE timeout (%ds); disconnecting.",
-                    ctx.room.name,
-                    settings.livekit_idle_timeout_seconds,
-                )
-                try:
-                    await publish_event({
-                        "type": "session_terminated",
-                        "reason": "idle_timeout",
-                        "limit_seconds": settings.livekit_idle_timeout_seconds,
-                    })
-                    await ctx.room.disconnect()
-                except Exception:
-                    pass
-                break
-
-    watchdog_task = asyncio.create_task(session_watchdog())
-    detector = SilenceDetector()
+    warm_up_tasks: list[asyncio.Task[None]] = []
+    pipeline: VoicePipeline | None = None
+    watchdog_task: asyncio.Task[None] | None = None
     pipeline_task: asyncio.Task[None] | None = None
 
     try:
+        for _prov in (stt_provider, llm_provider, tts_provider):
+            warm_up = getattr(_prov, "warm_up", None)
+            if callable(warm_up):
+                warm_up_tasks.append(asyncio.create_task(warm_up()))
+        registry = create_default_registry()
+        router = AgentRouter(registry=registry, llm=llm_provider)
+        pipeline = VoicePipeline(
+            stt=stt_provider,
+            llm=llm_provider,
+            tts=tts_provider,
+            router=router,
+            on_event=publish_event,
+            on_audio_chunk=play_audio_chunk,
+            user_id=_livekit_identity_to_user_id(participant.identity),
+            session_id=ctx.room.name,
+        )
+
+        # Inject DesktopBridge so fast-path and desktop tools can reach the companion.
+        user_id_str = _livekit_identity_to_user_id(participant.identity)
+        if user_id_str:
+            bridge = DesktopBridge(room=ctx.room, user_id=user_id_str)
+            pipeline.context.metadata["desktop_bridge"] = bridge
+
+        session_start_time = time.monotonic()
+        last_activity_time = time.monotonic()
+
+        @ctx.room.on("data_received")
+        def on_data_received(data_packet: rtc.DataPacket) -> None:
+            nonlocal last_activity_time
+            last_activity_time = time.monotonic()
+            try:
+                raw_text = data_packet.data.decode("utf-8")
+                payload = json.loads(raw_text)
+                if payload.get("type") == "user_chat" and payload.get("text"):
+                    text = str(payload["text"])
+                    logger.info("received typed input via data channel: %s", text[:60])
+                    if pipeline is not None:
+                        asyncio.create_task(pipeline.process_text_turn(text))
+            except Exception:
+                logger.warning("failed to process incoming room data packet")
+
+        async def session_watchdog() -> None:
+            """Enforces idle timeout and maximum session length to conserve LiveKit minutes."""
+            while True:
+                await asyncio.sleep(5)
+                now = time.monotonic()
+                if settings.livekit_max_session_seconds > 0 and (now - session_start_time) > settings.livekit_max_session_seconds:
+                    logger.warning(
+                        "LiveKit room %s exceeded MAX session duration (%ds); disconnecting.",
+                        ctx.room.name,
+                        settings.livekit_max_session_seconds,
+                    )
+                    try:
+                        await publish_event({
+                            "type": "session_terminated",
+                            "reason": "max_session_duration_exceeded",
+                            "limit_seconds": settings.livekit_max_session_seconds,
+                        })
+                        await ctx.room.disconnect()
+                    except Exception:
+                        pass
+                    break
+
+                if settings.livekit_idle_timeout_seconds > 0 and (now - last_activity_time) > settings.livekit_idle_timeout_seconds:
+                    logger.warning(
+                        "LiveKit room %s reached IDLE timeout (%ds); disconnecting.",
+                        ctx.room.name,
+                        settings.livekit_idle_timeout_seconds,
+                    )
+                    try:
+                        await publish_event({
+                            "type": "session_terminated",
+                            "reason": "idle_timeout",
+                            "limit_seconds": settings.livekit_idle_timeout_seconds,
+                        })
+                        await ctx.room.disconnect()
+                    except Exception:
+                        pass
+                    break
+
+        watchdog_task = asyncio.create_task(session_watchdog())
+        detector = SilenceDetector()
+
         async for audio_event in stream:
             last_activity_time = time.monotonic()
-            speaking_now, completed_frames = detector.observe(audio_event.frame)
             speaking_now, completed_frames = detector.observe(audio_event.frame)
 
             # User Interruption: if user begins speaking while agent is actively speaking, interrupt!
@@ -320,9 +328,14 @@ async def entrypoint(ctx: JobContext) -> None:
             )
 
     finally:
+        for warm_task in warm_up_tasks:
+            if not warm_task.done():
+                warm_task.cancel()
+        if warm_up_tasks:
+            await asyncio.gather(*warm_up_tasks, return_exceptions=True)
         if watchdog_task is not None and not watchdog_task.done():
             watchdog_task.cancel()
-        if pipeline_task is not None:
+        if pipeline_task is not None and pipeline is not None:
             pipeline.interrupt()
             try:
                 await pipeline_task
@@ -330,6 +343,13 @@ async def entrypoint(ctx: JobContext) -> None:
                 pass
         await stream.aclose()
         await source.aclose()
+        for _prov in (stt_provider, llm_provider, tts_provider):
+            aclose = getattr(_prov, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    logger.warning("failed to close provider cleanly", exc_info=True)
         logger.info("NOVA voice worker stopped for room %s", ctx.room.name)
 
 

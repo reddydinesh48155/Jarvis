@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", "../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     groq_stt_model: str = "whisper-large-v3-turbo"
 
     gemini_api_key: str = ""
-    gemini_llm_model: str = "gemini-3-flash-preview"
+    gemini_llm_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-2"
 
     deepgram_api_key: str = ""

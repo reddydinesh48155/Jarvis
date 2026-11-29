@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import httpx
 from app.core.config import Settings
+from app.voice.providers.base import sanitize_httpx_error
 
 logger = logging.getLogger("nova.core.validator")
 
@@ -142,6 +143,13 @@ async def validate_configured_models(settings: Settings) -> list[str]:
             )
             logger.warning(msg)
             warnings.append(msg)
+        elif model_id and "preview" in model_id.lower():
+            msg = (
+                f"[PREVIEW MODEL] {label} model '{model_id}' is a preview release that may be "
+                "retired or rate-limited without notice. Switch to a stable model ID."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
 
     # 2. If provider keys are configured, perform a lightweight check (timeout 3.0s)
     # Gemini check
@@ -152,7 +160,8 @@ async def validate_configured_models(settings: Settings) -> list[str]:
             try:
                 async with httpx.AsyncClient(timeout=3.0) as client:
                     resp = await client.get(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}?key={settings.gemini_api_key}"
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}",
+                        headers={"x-goog-api-key": settings.gemini_api_key},
                     )
                     if resp.status_code in {404, 400}:
                         msg = (
@@ -162,7 +171,11 @@ async def validate_configured_models(settings: Settings) -> list[str]:
                         logger.warning(msg)
                         warnings.append(msg)
             except Exception as exc:
-                logger.debug("Failed online check for Gemini model %s: %s", model, exc)
+                logger.debug(
+                    "Failed online check for Gemini model %s: %s",
+                    model,
+                    sanitize_httpx_error(exc, settings.gemini_api_key),
+                )
 
     # Groq check
     if settings.groq_api_key and not settings.groq_api_key.startswith("your_"):
@@ -183,7 +196,11 @@ async def validate_configured_models(settings: Settings) -> list[str]:
                         logger.warning(msg)
                         warnings.append(msg)
             except Exception as exc:
-                logger.debug("Failed online check for Groq model %s: %s", model, exc)
+                logger.debug(
+                    "Failed online check for Groq model %s: %s",
+                    model,
+                    sanitize_httpx_error(exc, settings.groq_api_key),
+                )
 
     return warnings
 

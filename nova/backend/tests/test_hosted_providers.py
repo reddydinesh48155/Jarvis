@@ -79,6 +79,9 @@ async def test_groq_stt_transcription(monkeypatch):
 async def test_gemini_llm_success(monkeypatch):
     async def mock_post(self, url, *args, **kwargs):
         assert "generativelanguage.googleapis.com" in str(url)
+        assert "key=" not in str(url)
+        assert kwargs["headers"]["x-goog-api-key"] == "AIza_test_key"
+        assert kwargs["headers"]["Content-Type"] == "application/json"
         return httpx.Response(
             status_code=200,
             json={
@@ -103,6 +106,8 @@ async def test_gemini_llm_success(monkeypatch):
 async def test_gemini_embedding_provider_success(monkeypatch):
     async def mock_post(self, url, *args, **kwargs):
         assert "batchEmbedContents" in str(url)
+        assert "key=" not in str(url)
+        assert kwargs["headers"]["x-goog-api-key"] == "AIza_test_key"
         return httpx.Response(
             status_code=200,
             json={
@@ -140,4 +145,85 @@ async def test_deepgram_stt_transcription(monkeypatch):
     provider = DeepgramSTT(api_key="dg_test123")
     res = await provider.transcribe(b"\x00\x00" * 800)
     assert res == "Deepgram transcript"
+
+
+def test_gemini_payload_sets_minimal_thinking_for_gemini_3():
+    provider = GeminiLLM(api_key="AIza_test_key", model="gemini-3.5-flash-lite")
+    payload = provider._format_payload([ChatMessage(role="user", content="Hi")])
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_and_error_sanitization(monkeypatch):
+    secret = "AIza_secret_never_leak"
+
+    class _StreamCtx:
+        def __init__(self, url: str, headers: dict[str, str]):
+            self.url = url
+            self.headers = headers
+            self.status_code = 200
+
+        async def __aenter__(self):
+            assert "streamGenerateContent?alt=sse" in self.url
+            assert "key=" not in self.url
+            assert self.headers["x-goog-api-key"] == secret
+            assert self.headers["Content-Type"] == "application/json"
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"candidates":[{"content":{"parts":[{"text":"Streamed"}]}}]}'
+
+    def mock_stream(self, method, url, *args, **kwargs):
+        return _StreamCtx(str(url), kwargs["headers"])
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream)
+    provider = GeminiLLM(api_key=secret, model="gemini-3.5-flash-lite")
+    chunks = [c async for c in provider.stream_response([ChatMessage(role="user", content="Hi")])]
+    assert "".join(chunks) == "Streamed"
+
+    async def mock_post_fail(self, url, *args, **kwargs):
+        req = httpx.Request("POST", f"https://generativelanguage.googleapis.com/v1beta/test?key={secret}")
+        raise httpx.ConnectError(f"Failed connecting to {req.url} with {secret}", request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_fail)
+    with pytest.raises(ProviderError) as exc_info:
+        await provider.generate_response([ChatMessage(role="user", content="Hi")])
+    assert secret not in str(exc_info.value)
+    assert "https://" not in str(exc_info.value)
+
+    emb = GeminiEmbeddingProvider(api_key=secret, dimension=768)
+    with pytest.raises(RuntimeError) as emb_exc:
+        await emb.embed(["hello"])
+    assert secret not in str(emb_exc.value)
+    assert "https://" not in str(emb_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_deepgram_tts_requests_48khz_sample_rate(monkeypatch):
+    captured_urls: list[str] = []
+
+    class _StreamCtx:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 4096):
+            yield b"\x00\x00" * 16
+
+    def mock_stream(self, method, url, *args, **kwargs):
+        captured_urls.append(str(url))
+        return _StreamCtx()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream)
+    tts = DeepgramTTS(api_key="dg_test123")
+    audio = [c async for c in tts.synthesize("Hello")]
+    assert len(audio) == 1
+    assert captured_urls and "sample_rate=48000" in captured_urls[0]
 

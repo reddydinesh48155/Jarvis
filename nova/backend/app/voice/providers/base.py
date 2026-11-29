@@ -3,9 +3,74 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
+import re
 from typing import Any
+
+import httpx
+
+_URL_PATTERN = re.compile(r"https?://[^\s'\"]+")
+_SECRET_FIELD_PATTERN = re.compile(
+    r"(?i)\b(x-goog-api-key|authorization|api[_-]?key|key)(\s*[:=]\s*)([^\s,'\"&}]+)"
+)
+
+
+def sanitize_error_text(text: str, secret: str | None = None) -> str:
+    """Redact URLs, credential parameters, and explicit secret values from error text."""
+    sanitized = _URL_PATTERN.sub("[REDACTED_URL]", text)
+    sanitized = _SECRET_FIELD_PATTERN.sub(r"\1\2[REDACTED]", sanitized)
+    if secret:
+        sanitized = sanitized.replace(secret, "[REDACTED]")
+    return sanitized
+
+
+def sanitize_httpx_error(exc: Exception, secret: str | None = None) -> str:
+    """Return a safe exception message without leaking request URLs or secrets."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        raw = exc.response.text or exc.response.reason_phrase or f"HTTP {exc.response.status_code}"
+    elif isinstance(exc, httpx.TimeoutException):
+        return type(exc).__name__
+    else:
+        raw = str(exc) or type(exc).__name__
+    return sanitize_error_text(raw, secret=secret)
+
+
+class HttpClientMixin:
+    """Reusable persistent httpx.AsyncClient scoped to the active event loop."""
+
+    timeout: float
+    _http_client: httpx.AsyncClient | None = None
+    _http_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(timeout=self.timeout)
+            self._http_loop = loop
+        return self._http_client
+
+    async def warm_up(self) -> None:
+        """Open the underlying HTTP/TLS connection early so first turns skip handshake latency."""
+        base_url = getattr(self, "base_url", None)
+        if not base_url:
+            return
+        try:
+            client = self._get_http_client()
+            await client.get(base_url, timeout=3.0)
+        except Exception:
+            pass
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_loop = None
 
 
 @dataclass

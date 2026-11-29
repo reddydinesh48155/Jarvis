@@ -149,11 +149,34 @@ async def execute_with_backoff(
     raise ProviderError(f"Provider '{name}' failed after {max_retries + 1} attempts: {last_exc}") from last_exc
 
 
-class LLMChain(LLMProvider):
+class _ProviderChainMixin:
+    """Shared lifecycle helpers (warm-up and cleanup) for provider chains."""
+
+    providers: list[tuple[str, Any]]
+
+    async def warm_up(self) -> None:
+        for _, provider in self.providers:
+            warm = getattr(provider, "warm_up", None)
+            if callable(warm):
+                await warm()
+
+    async def aclose(self) -> None:
+        for name, provider in self.providers:
+            close = getattr(provider, "aclose", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    logger.warning("failed to close provider '%s'", name, exc_info=True)
+
+
+class LLMChain(_ProviderChainMixin, LLMProvider):
     """Resilient LLM chain with per-provider circuit breaker and failover."""
 
     def __init__(self, providers: list[tuple[str, LLMProvider]]) -> None:
         self.providers = providers
+        self.last_provider: str | None = None
+        self.last_ttft_ms: float | None = None
 
     async def generate_response(
         self,
@@ -161,6 +184,8 @@ class LLMChain(LLMProvider):
         temperature: float = 0.7,
         max_tokens: int | None = None,
     ) -> str:
+        self.last_provider = None
+        self.last_ttft_ms = None
         last_error: Exception | None = None
         for name, provider in self.providers:
             breaker = get_circuit_breaker(f"llm_{name}")
@@ -177,6 +202,7 @@ class LLMChain(LLMProvider):
                 start = time.perf_counter()
                 res = await execute_with_backoff(f"llm_{name}", _call)
                 duration_ms = (time.perf_counter() - start) * 1000.0
+                self.last_provider = name
                 logger.info("LLM provider '%s' succeeded in %.1fms", name, duration_ms)
                 return res
             except Exception as exc:
@@ -192,6 +218,8 @@ class LLMChain(LLMProvider):
         max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
         """Stream response with strict failover rule: fail over ONLY before the first token."""
+        self.last_provider = None
+        self.last_ttft_ms = None
         last_error: Exception | None = None
         for name, provider in self.providers:
             breaker = get_circuit_breaker(f"llm_{name}")
@@ -200,12 +228,29 @@ class LLMChain(LLMProvider):
                 continue
 
             token_yielded = False
+            start = time.perf_counter()
+            ttft_ms: float | None = None
             try:
                 async for token in provider.stream_response(
                     messages=messages, temperature=temperature, max_tokens=max_tokens
                 ):
+                    if not token_yielded:
+                        ttft_ms = (time.perf_counter() - start) * 1000.0
+                        self.last_provider = name
+                        self.last_ttft_ms = ttft_ms
                     token_yielded = True
                     yield token
+                total_ms = (time.perf_counter() - start) * 1000.0
+                self.last_provider = name
+                if ttft_ms is None:
+                    ttft_ms = total_ms
+                    self.last_ttft_ms = ttft_ms
+                logger.info(
+                    "LLM provider '%s' streamed response (ttft=%.1fms total=%.1fms)",
+                    name,
+                    ttft_ms,
+                    total_ms,
+                )
                 breaker.record_success()
                 return
             except Exception as exc:
@@ -231,13 +276,15 @@ class LLMChain(LLMProvider):
         raise ProviderError(f"All LLM providers in chain failed before emitting tokens: {last_error}")
 
 
-class STTChain(STTProvider):
+class STTChain(_ProviderChainMixin, STTProvider):
     """Resilient Speech-to-Text chain with circuit breaker and failover."""
 
     def __init__(self, providers: list[tuple[str, STTProvider]]) -> None:
         self.providers = providers
+        self.last_provider: str | None = None
 
     async def transcribe(self, audio_data: bytes, sample_rate: int = 16000) -> str:
+        self.last_provider = None
         last_error: Exception | None = None
         for name, provider in self.providers:
             breaker = get_circuit_breaker(f"stt_{name}")
@@ -252,6 +299,7 @@ class STTChain(STTProvider):
                 start = time.perf_counter()
                 res = await execute_with_backoff(f"stt_{name}", _call)
                 duration_ms = (time.perf_counter() - start) * 1000.0
+                self.last_provider = name
                 logger.info("STT provider '%s' transcribed audio in %.1fms", name, duration_ms)
                 return res
             except Exception as exc:
@@ -261,13 +309,15 @@ class STTChain(STTProvider):
         raise ProviderError(f"All STT providers in chain failed: {last_error}")
 
 
-class TTSChain(TTSProvider):
+class TTSChain(_ProviderChainMixin, TTSProvider):
     """Resilient Text-to-Speech chain with circuit breaker and failover."""
 
     def __init__(self, providers: list[tuple[str, TTSProvider]]) -> None:
         self.providers = providers
+        self.last_provider: str | None = None
 
     async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+        self.last_provider = None
         last_error: Exception | None = None
         for name, provider in self.providers:
             breaker = get_circuit_breaker(f"tts_{name}")
@@ -276,10 +326,23 @@ class TTSChain(TTSProvider):
                 continue
 
             chunk_yielded = False
+            start = time.perf_counter()
+            first_chunk_ms: float | None = None
             try:
                 async for chunk in provider.synthesize(text):
+                    if not chunk_yielded:
+                        first_chunk_ms = (time.perf_counter() - start) * 1000.0
+                        self.last_provider = name
                     chunk_yielded = True
                     yield chunk
+                total_ms = (time.perf_counter() - start) * 1000.0
+                self.last_provider = name
+                logger.info(
+                    "TTS provider '%s' synthesized audio (first_chunk=%.1fms total=%.1fms)",
+                    name,
+                    first_chunk_ms if first_chunk_ms is not None else total_ms,
+                    total_ms,
+                )
                 breaker.record_success()
                 return
             except Exception as exc:
@@ -293,7 +356,7 @@ class TTSChain(TTSProvider):
         raise ProviderError(f"All TTS providers in chain failed: {last_error}")
 
 
-class EmbeddingChain(EmbeddingProvider):
+class EmbeddingChain(_ProviderChainMixin, EmbeddingProvider):
     """Resilient Embedding chain with circuit breaker and failover."""
 
     def __init__(self, providers: list[tuple[str, EmbeddingProvider]], dimension: int = 768) -> None:

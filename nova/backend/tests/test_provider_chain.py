@@ -130,3 +130,36 @@ def test_health_providers_registry():
     assert "diag_test" in states
     assert states["diag_test"]["consecutive_failures"] >= 1
 
+
+@pytest.mark.asyncio
+async def test_provider_chains_aclose_inner_providers():
+    closed: list[str] = []
+
+    class _ClosableLLM(MockWorkingLLM):
+        async def aclose(self) -> None:
+            closed.append("llm")
+
+    class _ClosableSTT(STTProvider):
+        async def transcribe(self, audio_data: bytes, sample_rate: int = 16000) -> str:
+            return "ok"
+
+        async def aclose(self) -> None:
+            closed.append("stt")
+
+    class _ClosableTTS(TTSProvider):
+        async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+            yield b""
+
+        async def aclose(self) -> None:
+            closed.append("tts")
+
+    llm_chain = LLMChain([("closable", _ClosableLLM()), ("plain", MockWorkingLLM())])
+    stt_chain = STTChain([("closable", _ClosableSTT())])
+    tts_chain = TTSChain([("closable", _ClosableTTS())])
+
+    await llm_chain.aclose()
+    await stt_chain.aclose()
+    await tts_chain.aclose()
+
+    assert closed == ["llm", "stt", "tts"]
+

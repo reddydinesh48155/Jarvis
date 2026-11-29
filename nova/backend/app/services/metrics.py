@@ -29,12 +29,16 @@ class TurnMetricsData:
     agent_name: str = "main_assistant"
     routing_reason: str | None = None
 
-    # Stage Latencies (ms)
+    # Stage Latencies (ms) & Active Providers
     stt_latency_ms: float | None = None
+    llm_ttft_ms: float | None = None
     llm_latency_ms: float | None = None
     tts_latency_ms: float | None = None
     tool_latency_ms: float | None = None
     total_turn_latency_ms: float = 0.0
+    stt_provider: str | None = None
+    llm_provider: str | None = None
+    tts_provider: str | None = None
 
     # Tool invocation
     tool_name: str | None = None
@@ -78,12 +82,16 @@ class MetricsTracker:
         self._memory_records.append(metrics)
 
         logger.info(
-            "TURN METRIC: session=%s agent=%s total=%.1fms stt=%.1fms llm=%.1fms tts=%.1fms tool=%s success=%s error=%s",
+            "TURN METRIC: session=%s agent=%s total=%.1fms stt=%s(%.1fms) llm=%s(ttft=%.1fms total=%.1fms) tts=%s(%.1fms) tool=%s success=%s error=%s",
             metrics.session_id or "-",
             metrics.agent_name,
             metrics.total_turn_latency_ms,
+            metrics.stt_provider or "-",
             metrics.stt_latency_ms or 0.0,
+            metrics.llm_provider or "-",
+            metrics.llm_ttft_ms or 0.0,
             metrics.llm_latency_ms or 0.0,
+            metrics.tts_provider or "-",
             metrics.tts_latency_ms or 0.0,
             metrics.tool_name or "-",
             metrics.tool_success if metrics.tool_success is not None else "-",
@@ -105,10 +113,14 @@ class MetricsTracker:
                         agent_name=metrics.agent_name,
                         routing_reason=metrics.routing_reason,
                         stt_latency_ms=metrics.stt_latency_ms,
+                        llm_ttft_ms=metrics.llm_ttft_ms,
                         llm_latency_ms=metrics.llm_latency_ms,
                         tts_latency_ms=metrics.tts_latency_ms,
                         tool_latency_ms=metrics.tool_latency_ms,
                         total_turn_latency_ms=metrics.total_turn_latency_ms,
+                        stt_provider=metrics.stt_provider,
+                        llm_provider=metrics.llm_provider,
+                        tts_provider=metrics.tts_provider,
                         tool_name=metrics.tool_name,
                         tool_success=metrics.tool_success,
                         token_usage_prompt=metrics.token_usage_prompt,
@@ -122,6 +134,34 @@ class MetricsTracker:
         except Exception as exc:
             logger.debug("could not write turn metric to database: %s", exc)
 
+    @staticmethod
+    def _build_provider_breakdown(records: list[Any]) -> dict[str, dict[str, int]]:
+        breakdown: dict[str, dict[str, int]] = {"stt": {}, "llm": {}, "tts": {}}
+        for rec in records:
+            for stage, attr in (("stt", "stt_provider"), ("llm", "llm_provider"), ("tts", "tts_provider")):
+                provider = getattr(rec, attr, None)
+                if provider:
+                    breakdown[stage][provider] = breakdown[stage].get(provider, 0) + 1
+        return breakdown
+
+    @staticmethod
+    def _serialize_recent_turn(rec: Any) -> dict[str, Any]:
+        ts = getattr(rec, "created_at", None) or getattr(rec, "timestamp", None)
+        return {
+            "session_id": getattr(rec, "session_id", None),
+            "agent_name": getattr(rec, "agent_name", "main_assistant"),
+            "stt_latency_ms": getattr(rec, "stt_latency_ms", None),
+            "llm_ttft_ms": getattr(rec, "llm_ttft_ms", None),
+            "llm_latency_ms": getattr(rec, "llm_latency_ms", None),
+            "tts_latency_ms": getattr(rec, "tts_latency_ms", None),
+            "total_turn_latency_ms": float(getattr(rec, "total_turn_latency_ms", 0.0) or 0.0),
+            "stt_provider": getattr(rec, "stt_provider", None),
+            "llm_provider": getattr(rec, "llm_provider", None),
+            "tts_provider": getattr(rec, "tts_provider", None),
+            "error_type": getattr(rec, "error_type", None),
+            "created_at": ts.isoformat() if ts is not None else None,
+        }
+
     async def get_overview(self, db: AsyncSession | None = None) -> dict[str, Any]:
         """Aggregate performance overview: sessions, turns, average latencies, and error rates."""
         if db is not None:
@@ -133,6 +173,7 @@ class MetricsTracker:
                         await db.scalar(select(func.count(func.distinct(UsageRecord.session_id)))) or 0
                     )
                     avg_stt = await db.scalar(select(func.avg(UsageRecord.stt_latency_ms))) or 0.0
+                    avg_ttft = await db.scalar(select(func.avg(UsageRecord.llm_ttft_ms))) or 0.0
                     avg_llm = await db.scalar(select(func.avg(UsageRecord.llm_latency_ms))) or 0.0
                     avg_tts = await db.scalar(select(func.avg(UsageRecord.tts_latency_ms))) or 0.0
                     avg_tool = await db.scalar(select(func.avg(UsageRecord.tool_latency_ms))) or 0.0
@@ -141,12 +182,18 @@ class MetricsTracker:
                         select(func.count()).where(UsageRecord.error_count > 0)
                     ) or 0
                     error_rate = round(total_errors / total_turns, 4) if total_turns > 0 else 0.0
+                    all_records = (
+                        await db.execute(select(UsageRecord).order_by(UsageRecord.created_at.desc()))
+                    ).scalars().all()
+                    provider_breakdown = self._build_provider_breakdown(list(all_records))
+                    recent_turns = [self._serialize_recent_turn(r) for r in all_records[:10]]
 
                     return {
                         "total_sessions": total_sessions,
                         "total_turns": total_turns,
                         "avg_latencies": {
                             "stt": round(float(avg_stt), 2),
+                            "llm_ttft": round(float(avg_ttft), 2),
                             "llm": round(float(avg_llm), 2),
                             "tts": round(float(avg_tts), 2),
                             "tool": round(float(avg_tool), 2),
@@ -154,6 +201,8 @@ class MetricsTracker:
                         },
                         "error_rate": error_rate,
                         "total_errors": total_errors,
+                        "provider_breakdown": provider_breakdown,
+                        "recent_turns": recent_turns,
                     }
             except Exception as exc:
                 logger.debug("DB query failed in get_overview, falling back to in-memory: %s", exc)
@@ -165,13 +214,23 @@ class MetricsTracker:
             return {
                 "total_sessions": 0,
                 "total_turns": 0,
-                "avg_latencies": {"stt": 0.0, "llm": 0.0, "tts": 0.0, "tool": 0.0, "total": 0.0},
+                "avg_latencies": {
+                    "stt": 0.0,
+                    "llm_ttft": 0.0,
+                    "llm": 0.0,
+                    "tts": 0.0,
+                    "tool": 0.0,
+                    "total": 0.0,
+                },
                 "error_rate": 0.0,
                 "total_errors": 0,
+                "provider_breakdown": {"stt": {}, "llm": {}, "tts": {}},
+                "recent_turns": [],
             }
 
         sessions = {r.session_id for r in records if r.session_id}
         stt_vals = [r.stt_latency_ms for r in records if r.stt_latency_ms is not None]
+        ttft_vals = [r.llm_ttft_ms for r in records if r.llm_ttft_ms is not None]
         llm_vals = [r.llm_latency_ms for r in records if r.llm_latency_ms is not None]
         tts_vals = [r.tts_latency_ms for r in records if r.tts_latency_ms is not None]
         tool_vals = [r.tool_latency_ms for r in records if r.tool_latency_ms is not None]
@@ -183,6 +242,7 @@ class MetricsTracker:
             "total_turns": total_turns,
             "avg_latencies": {
                 "stt": round(sum(stt_vals) / len(stt_vals), 2) if stt_vals else 0.0,
+                "llm_ttft": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else 0.0,
                 "llm": round(sum(llm_vals) / len(llm_vals), 2) if llm_vals else 0.0,
                 "tts": round(sum(tts_vals) / len(tts_vals), 2) if tts_vals else 0.0,
                 "tool": round(sum(tool_vals) / len(tool_vals), 2) if tool_vals else 0.0,
@@ -190,6 +250,8 @@ class MetricsTracker:
             },
             "error_rate": round(len(error_turns) / total_turns, 4),
             "total_errors": len(error_turns),
+            "provider_breakdown": self._build_provider_breakdown(records),
+            "recent_turns": [self._serialize_recent_turn(r) for r in reversed(records[-10:])],
         }
 
     async def get_agent_breakdown(self, db: AsyncSession | None = None) -> dict[str, Any]:

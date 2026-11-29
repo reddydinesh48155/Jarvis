@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
-from app.voice.providers.base import ChatMessage, LLMProvider, ProviderError, STTProvider
+from app.voice.providers.base import ChatMessage, HttpClientMixin, LLMProvider, ProviderError, STTProvider
 
 logger = logging.getLogger("nova.voice.providers.groq")
 
@@ -30,7 +30,7 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) ->
     return buf.getvalue()
 
 
-class GroqLLM(LLMProvider):
+class GroqLLM(HttpClientMixin, LLMProvider):
     """Hosted LLM provider via Groq's OpenAI-compatible API."""
 
     def __init__(
@@ -77,16 +77,16 @@ class GroqLLM(LLMProvider):
 
         url = f"{self.base_url}/chat/completions"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, headers=self._headers(), json=payload)
-                if response.status_code == 429:
-                    raise ProviderError("Groq rate limit exceeded (429)")
-                response.raise_for_status()
-                data = response.json()
-                choices = data.get("choices", [])
-                if not choices:
-                    raise ProviderError("Groq response contained no choices")
-                return str(choices[0].get("message", {}).get("content", "")).strip()
+            client = self._get_http_client()
+            response = await client.post(url, headers=self._headers(), json=payload)
+            if response.status_code == 429:
+                raise ProviderError("Groq rate limit exceeded (429)")
+            response.raise_for_status()
+            data = response.json()
+            choices = data.get("choices", [])
+            if not choices:
+                raise ProviderError("Groq response contained no choices")
+            return str(choices[0].get("message", {}).get("content", "")).strip()
         except httpx.TimeoutException as exc:
             raise ProviderError(f"Groq LLM timed out after {self.timeout}s: {exc}") from exc
         except httpx.HTTPStatusError as exc:
@@ -115,32 +115,32 @@ class GroqLLM(LLMProvider):
 
         url = f"{self.base_url}/chat/completions"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                async with client.stream("POST", url, headers=self._headers(), json=payload) as response:
-                    if response.status_code == 429:
-                        raise ProviderError("Groq rate limit exceeded (429)")
-                    if response.status_code >= 400:
-                        body = await response.aread()
-                        raise ProviderError(f"Groq HTTP error {response.status_code}: {body.decode(errors='ignore')}")
+            client = self._get_http_client()
+            async with client.stream("POST", url, headers=self._headers(), json=payload) as response:
+                if response.status_code == 429:
+                    raise ProviderError("Groq rate limit exceeded (429)")
+                if response.status_code >= 400:
+                    body = await response.aread()
+                    raise ProviderError(f"Groq HTTP error {response.status_code}: {body.decode(errors='ignore')}")
 
-                    async for line in response.aiter_lines():
-                        line = line.strip()
-                        if not line or line.startswith(":"):
+                async for line in response.aiter_lines():
+                    line = line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("data: "):
+                        data_str = line[6:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            choices = chunk.get("choices", [])
+                            if choices:
+                                delta = choices[0].get("delta", {})
+                                content = delta.get("content")
+                                if content:
+                                    yield content
+                        except json.JSONDecodeError:
                             continue
-                        if line.startswith("data: "):
-                            data_str = line[6:].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data_str)
-                                choices = chunk.get("choices", [])
-                                if choices:
-                                    delta = choices[0].get("delta", {})
-                                    content = delta.get("content")
-                                    if content:
-                                        yield content
-                            except json.JSONDecodeError:
-                                continue
         except httpx.TimeoutException as exc:
             raise ProviderError(f"Groq streaming timed out after {self.timeout}s: {exc}") from exc
         except Exception as exc:
@@ -149,7 +149,7 @@ class GroqLLM(LLMProvider):
             raise ProviderError(f"Groq streaming failed: {exc}") from exc
 
 
-class GroqSTT(STTProvider):
+class GroqSTT(HttpClientMixin, STTProvider):
     """Hosted Speech-to-Text provider powered by Groq's Whisper API."""
 
     def __init__(
@@ -181,13 +181,13 @@ class GroqSTT(STTProvider):
         data = {"model": self.model, "response_format": "json"}
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, headers=headers, files=files, data=data)
-                if response.status_code == 429:
-                    raise ProviderError("Groq STT rate limit exceeded (429)")
-                response.raise_for_status()
-                res_json = response.json()
-                return str(res_json.get("text", "")).strip()
+            client = self._get_http_client()
+            response = await client.post(url, headers=headers, files=files, data=data)
+            if response.status_code == 429:
+                raise ProviderError("Groq STT rate limit exceeded (429)")
+            response.raise_for_status()
+            res_json = response.json()
+            return str(res_json.get("text", "")).strip()
         except httpx.TimeoutException as exc:
             raise ProviderError(f"Groq STT timed out after {self.timeout}s: {exc}") from exc
         except httpx.HTTPStatusError as exc:

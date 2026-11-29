@@ -200,12 +200,16 @@ class UsageRecord(Base):
     agent_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     routing_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
-    # Stage Latencies (milliseconds)
+    # Stage Latencies (milliseconds) & Active Providers
     stt_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    llm_ttft_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     llm_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     tts_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     tool_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     total_turn_latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    stt_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    llm_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tts_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Tool Execution Telemetry
     tool_name: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)

@@ -81,9 +81,13 @@ class TestAnalyticsAggregation:
                 session_id="session-1",
                 agent_name="coding",
                 stt_latency_ms=100.0,
+                llm_ttft_ms=180.0,
                 llm_latency_ms=400.0,
                 tts_latency_ms=200.0,
                 total_turn_latency_ms=700.0,
+                stt_provider="groq",
+                llm_provider="groq",
+                tts_provider="piper",
                 error_count=0,
             )
         )
@@ -92,9 +96,13 @@ class TestAnalyticsAggregation:
                 session_id="session-2",
                 agent_name="research",
                 stt_latency_ms=200.0,
+                llm_ttft_ms=220.0,
                 llm_latency_ms=600.0,
                 tts_latency_ms=300.0,
                 total_turn_latency_ms=1100.0,
+                stt_provider="groq",
+                llm_provider="gemini",
+                tts_provider="deepgram",
                 error_type="tts_error",
                 error_count=1,
             )
@@ -108,9 +116,12 @@ class TestAnalyticsAggregation:
         assert data["total_errors"] == 1
         assert data["error_rate"] == 0.5
         assert data["avg_latencies"]["stt"] == 150.0
+        assert data["avg_latencies"]["llm_ttft"] == 200.0
         assert data["avg_latencies"]["llm"] == 500.0
         assert data["avg_latencies"]["tts"] == 250.0
         assert data["avg_latencies"]["total"] == 900.0
+        assert data["provider_breakdown"]["llm"] == {"groq": 1, "gemini": 1}
+        assert len(data["recent_turns"]) == 2
 
     @pytest.mark.asyncio
     async def test_agent_breakdown_aggregation(self, client: TestClient) -> None:

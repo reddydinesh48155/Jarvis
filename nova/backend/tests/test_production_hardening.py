@@ -258,6 +258,21 @@ async def test_validate_configured_models_passes_for_active_models():
     assert len(warnings) == 0
 
 
+@pytest.mark.asyncio
+async def test_validate_configured_models_warns_on_preview_models():
+    from app.core.validator import validate_configured_models
+
+    s = Settings(
+        gemini_llm_model="gemini-3-flash-preview",
+        gemini_embedding_model="gemini-embedding-2",
+        groq_llm_model="qwen/qwen3.8-27b",
+        groq_stt_model="whisper-large-v3-turbo",
+        jwt_secret_key="a" * 32,
+    )
+    warnings = await validate_configured_models(s)
+    assert any("[PREVIEW MODEL]" in w and "gemini-3-flash-preview" in w for w in warnings)
+
+
 def test_cli_create_admin_warns_on_cli_password(caplog):
     import subprocess
     import sys
@@ -363,5 +378,32 @@ async def test_ratelimit_health_bypass_and_fixed_window_ttl(client):
             assert client.get("/health/ready").status_code == 200
     finally:
         settings.rate_limit_api_per_minute = orig_limit
+
+
+@pytest.mark.asyncio
+async def test_validate_configured_models_uses_gemini_header(monkeypatch):
+    import httpx
+    from app.core.validator import validate_configured_models
+
+    captured_calls: list[tuple[str, dict[str, str]]] = []
+
+    async def mock_get(self, url, *args, **kwargs):
+        captured_calls.append((str(url), dict(kwargs.get("headers") or {})))
+        return httpx.Response(status_code=200, json={}, request=httpx.Request("GET", str(url)))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+    s = Settings(
+        gemini_api_key="AIza_header_test_key",
+        gemini_llm_model="gemini-3.5-flash-lite",
+        gemini_embedding_model="gemini-embedding-2",
+        groq_api_key="",
+        jwt_secret_key="a" * 32,
+    )
+    warnings = await validate_configured_models(s)
+    assert warnings == []
+    assert len(captured_calls) >= 2
+    for url, headers in captured_calls:
+        assert "key=" not in url
+        assert headers.get("x-goog-api-key") == "AIza_header_test_key"
 
 

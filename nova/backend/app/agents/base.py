@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 
 from app.middleware.sanitization import sanitize_tool_output
 from abc import ABC, abstractmethod
@@ -122,6 +123,23 @@ class BaseAgent(ABC):
             )
         )
 
+    async def _collect_stream_response(
+        self,
+        llm: LLMProvider,
+        messages: list[ChatMessage],
+    ) -> tuple[str, float | None]:
+        """Collect streamed completion tokens and return (text, ttft_ms)."""
+        start = time.perf_counter()
+        ttft_ms: float | None = None
+        chunks: list[str] = []
+        async for token in llm.stream_response(messages):
+            if ttft_ms is None and token:
+                ttft_ms = (time.perf_counter() - start) * 1000.0
+            chunks.append(token)
+        if ttft_ms is None:
+            ttft_ms = getattr(llm, "last_ttft_ms", None)
+        return "".join(chunks).strip(), ttft_ms
+
     async def handle(
         self,
         user_input: str,
@@ -136,11 +154,12 @@ class BaseAgent(ABC):
 
         if not available_tools:
             messages = self.get_messages_for_prompt(user_input, context)
-            response_text = await llm.generate_response(messages)
+            response_text, ttft_ms = await self._collect_stream_response(llm, messages)
             return AgentResponse(
                 content=response_text,
                 agent_name=self.name,
                 agent_display_name=self.display_name,
+                metadata={"llm_ttft_ms": ttft_ms},
             )
 
         # Build prompt equipped with tool instructions
@@ -149,7 +168,7 @@ class BaseAgent(ABC):
         messages.extend(context.conversation_history)
         messages.append(ChatMessage(role="user", content=user_input))
 
-        first_response = await llm.generate_response(messages)
+        first_response, first_ttft_ms = await self._collect_stream_response(llm, messages)
         tool_call = self._parse_tool_call(first_response)
 
         if tool_call is None:
@@ -158,6 +177,7 @@ class BaseAgent(ABC):
                 content=first_response,
                 agent_name=self.name,
                 agent_display_name=self.display_name,
+                metadata={"llm_ttft_ms": first_ttft_ms},
             )
 
         tool_name = tool_call.get("tool", "")
@@ -168,11 +188,12 @@ class BaseAgent(ABC):
             logger.warning("agent requested unknown tool '%s'", tool_name)
             messages.append(ChatMessage(role="assistant", content=first_response))
             messages.append(ChatMessage(role="user", content=f"Tool error: '{tool_name}' is not recognized."))
-            final_text = await llm.generate_response(messages)
+            final_text, final_ttft_ms = await self._collect_stream_response(llm, messages)
             return AgentResponse(
                 content=final_text,
                 agent_name=self.name,
                 agent_display_name=self.display_name,
+                metadata={"llm_ttft_ms": final_ttft_ms if final_ttft_ms is not None else first_ttft_ms},
             )
 
         # Emit running event
@@ -237,12 +258,16 @@ class BaseAgent(ABC):
                 ),
             )
         )
-        final_text = await llm.generate_response(messages)
+        final_text, final_ttft_ms = await self._collect_stream_response(llm, messages)
         return AgentResponse(
             content=final_text,
             agent_name=self.name,
             agent_display_name=self.display_name,
-            metadata={"tool_called": tool.name, "tool_result": tool_result.to_dict()},
+            metadata={
+                "tool_called": tool.name,
+                "tool_result": tool_result.to_dict(),
+                "llm_ttft_ms": final_ttft_ms if final_ttft_ms is not None else first_ttft_ms,
+            },
         )
 
     async def handle_stream(

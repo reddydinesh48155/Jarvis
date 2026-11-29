@@ -1,6 +1,14 @@
-﻿.venv/
+.venv/
 .venv312/
 __pycache__/
 *.pyc
 .env
+.env.*
 nova/.env
+nova/.env.*
+nova/backend/.env
+nova/frontend/.env.local
+!*.env.example
+!*.env.hosted.example
+!nova/.env.example
+!nova/.env.hosted.example

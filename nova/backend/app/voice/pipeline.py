@@ -216,8 +216,10 @@ class VoicePipeline:
             raw_transcript = await self.stt.transcribe(audio_data, sample_rate=sample_rate)
             transcript = sanitize_user_input(raw_transcript)
             turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
+            turn_metrics.stt_provider = getattr(self.stt, "last_provider", None)
         except Exception as exc:
             turn_metrics.stt_latency_ms = (time.perf_counter() - stt_start_time) * 1000.0
+            turn_metrics.stt_provider = getattr(self.stt, "last_provider", None)
             turn_metrics.error_type = "stt_error"
             turn_metrics.error_count = 1
             turn_metrics.total_turn_latency_ms = (time.perf_counter() - turn_start_time) * 1000.0
@@ -304,12 +306,15 @@ class VoicePipeline:
             "is_final": True,
         })
         await self._set_state("speaking")
+        tts_start_time = time.perf_counter()
         try:
             async for chunk in self.tts.synthesize(spoken_text):
                 if self._is_interrupted:
                     break
                 if self.on_audio_chunk is not None:
                     await self.on_audio_chunk(chunk)
+            turn_metrics.tts_latency_ms = (time.perf_counter() - tts_start_time) * 1000.0
+            turn_metrics.tts_provider = getattr(self.tts, "last_provider", None)
         except Exception as exc:
             logger.debug("TTS synthesis failed during limit notification: %s", exc)
         if not self._is_interrupted:
@@ -548,6 +553,7 @@ class VoicePipeline:
                         await self.on_audio_chunk(audio_chunk)
                     except Exception as exc:
                         logger.warning("audio chunk playback error: %s", exc)
+            turn_metrics.tts_provider = getattr(self.tts, "last_provider", None)
         except Exception as exc:
             logger.exception("TTS failure in fast-path: %s", exc)
 
@@ -788,6 +794,10 @@ class VoicePipeline:
             return
 
         # Step 3: Agent reasoning & response generation
+        if hasattr(self.llm, "last_provider"):
+            self.llm.last_provider = None
+        if hasattr(self.llm, "last_ttft_ms"):
+            self.llm.last_ttft_ms = None
         llm_start_time = time.perf_counter()
         agent_response = None
         try:
@@ -797,6 +807,10 @@ class VoicePipeline:
                 llm=self.llm,
             )
             turn_metrics.llm_latency_ms = (time.perf_counter() - llm_start_time) * 1000.0
+            turn_metrics.llm_provider = getattr(self.llm, "last_provider", None)
+            meta = agent_response.metadata if hasattr(agent_response, "metadata") and agent_response.metadata else {}
+            agent_ttft = meta.get("llm_ttft_ms")
+            turn_metrics.llm_ttft_ms = agent_ttft if agent_ttft is not None else getattr(self.llm, "last_ttft_ms", None)
             response_text = agent_response.content.strip()
 
             # Record tool telemetry if tool was executed
@@ -902,8 +916,10 @@ class VoicePipeline:
                     except Exception as exc:
                         logger.warning("audio chunk playback error: %s", exc)
             turn_metrics.tts_latency_ms = (time.perf_counter() - tts_start_time) * 1000.0
+            turn_metrics.tts_provider = getattr(self.tts, "last_provider", None)
         except Exception as exc:
             turn_metrics.tts_latency_ms = (time.perf_counter() - tts_start_time) * 1000.0
+            turn_metrics.tts_provider = getattr(self.tts, "last_provider", None)
             turn_metrics.error_type = "tts_error"
             turn_metrics.error_count += 1
             logger.exception("TTS synthesis failure (%s)", exc)

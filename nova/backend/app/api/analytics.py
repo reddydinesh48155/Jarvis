@@ -20,10 +20,26 @@ router = APIRouter(prefix="/analytics", tags=["analytics"])
 
 class LatencyBreakdown(BaseModel):
     stt: float
+    llm_ttft: float = 0.0
     llm: float
     tts: float
     tool: float
     total: float
+
+
+class RecentTurnMetric(BaseModel):
+    session_id: str | None = None
+    agent_name: str
+    stt_latency_ms: float | None = None
+    llm_ttft_ms: float | None = None
+    llm_latency_ms: float | None = None
+    tts_latency_ms: float | None = None
+    total_turn_latency_ms: float
+    stt_provider: str | None = None
+    llm_provider: str | None = None
+    tts_provider: str | None = None
+    error_type: str | None = None
+    created_at: str | None = None
 
 
 class AnalyticsOverviewResponse(BaseModel):
@@ -32,6 +48,8 @@ class AnalyticsOverviewResponse(BaseModel):
     avg_latencies: LatencyBreakdown
     error_rate: float
     total_errors: int
+    provider_breakdown: dict[str, dict[str, int]] = Field(default_factory=dict)
+    recent_turns: list[RecentTurnMetric] = Field(default_factory=list)
 
 
 class AgentMetricItem(BaseModel):
@@ -87,6 +105,8 @@ async def get_analytics_overview(
         avg_latencies=LatencyBreakdown(**data["avg_latencies"]),
         error_rate=data["error_rate"],
         total_errors=data["total_errors"],
+        provider_breakdown=data.get("provider_breakdown", {}),
+        recent_turns=[RecentTurnMetric(**t) for t in data.get("recent_turns", [])],
     )
 
 

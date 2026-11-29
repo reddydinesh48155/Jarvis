@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timezone
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.db.models import DailyUsage
+from app.db.models import DailyUsage, User
 
 logger = logging.getLogger("nova.services.usage_guard")
 
@@ -66,6 +67,11 @@ class UsageGuardService:
         if is_admin:
             # Admins are exempt from demo caps
             return
+
+        if user_id is not None:
+            role = await db.scalar(select(User.role).where(User.id == user_id))
+            if role == "admin":
+                return
 
         today = self.get_today_utc()
 
