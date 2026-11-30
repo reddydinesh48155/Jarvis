@@ -227,3 +227,23 @@ async def test_deepgram_tts_requests_48khz_sample_rate(monkeypatch):
     assert len(audio) == 1
     assert captured_urls and "sample_rate=48000" in captured_urls[0]
 
+
+@pytest.mark.asyncio
+async def test_groq_stt_passes_language_and_zero_temperature(monkeypatch):
+    captured_data: list[dict[str, str]] = []
+
+    async def mock_post(self, url, *args, **kwargs):
+        captured_data.append(dict(kwargs.get("data") or {}))
+        return httpx.Response(
+            status_code=200,
+            json={"text": "Clean English transcription"},
+            request=httpx.Request("POST", str(url)),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+    provider = GroqSTT(api_key="gsk_test123", language="en")
+    transcript = await provider.transcribe(b"\x00\x00" * 800, sample_rate=16000)
+    assert transcript == "Clean English transcription"
+    assert captured_data[0]["language"] == "en"
+    assert captured_data[0]["temperature"] == "0.0"
+

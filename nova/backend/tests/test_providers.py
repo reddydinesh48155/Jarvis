@@ -78,3 +78,53 @@ def test_ollama_message_formatting():
         {"role": "user", "content": "User question"},
     ]
 
+
+@pytest.mark.asyncio
+async def test_piper_inprocess_caching_and_resampling(tmp_path, monkeypatch):
+    import struct
+    import sys
+    import types
+    from app.voice.providers import piper as piper_mod
+
+    onnx_file = tmp_path / "en_US-lessac-medium.onnx"
+    cfg_file = tmp_path / "en_US-lessac-medium.onnx.json"
+    onnx_file.write_bytes(b"fake-onnx")
+    cfg_file.write_text('{"audio": {"sample_rate": 22050}}', encoding="utf-8")
+
+    load_calls = 0
+
+    class FakeChunk:
+        sample_rate = 22050
+        audio_int16_bytes = struct.pack("<2205h", *([1000] * 2205))
+
+    class FakePiperVoice:
+        config = types.SimpleNamespace(sample_rate=22050)
+
+        @classmethod
+        def load(cls, model_path, config_path=None):
+            nonlocal load_calls
+            load_calls += 1
+            return cls()
+
+        def synthesize(self, text):
+            yield FakeChunk()
+
+    monkeypatch.setitem(sys.modules, "piper", types.SimpleNamespace(PiperVoice=FakePiperVoice))
+    piper_mod._VOICE_CACHE.clear()
+
+    tts = PiperTTS(voice=str(onnx_file), target_sample_rate=48000, chunk_size=4096)
+    await tts.warm_up()
+    assert load_calls == 1
+    first = b"".join([c async for c in tts.synthesize("First utterance")])
+    second = b"".join([c async for c in tts.synthesize("Second utterance")])
+
+    assert load_calls == 1
+    # 0.1s at 22050 Hz -> ~0.1s at 48000 Hz (~4800 samples = ~9600 bytes)
+    assert len(first) > 8500
+    assert len(second) > 8500
+
+    # Pure-Python linear resampling fallback path works cleanly too
+    monkeypatch.setattr(piper_mod, "audioop", None)
+    py_pcm, _ = piper_mod.resample_pcm16(FakeChunk.audio_int16_bytes, 22050, 48000)
+    assert len(py_pcm) == 4800 * 2
+

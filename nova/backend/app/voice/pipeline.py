@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -36,6 +36,11 @@ logger = logging.getLogger("nova.voice.pipeline")
 # Affirmative keywords that indicate the user confirms a memory proposal
 _CONFIRM_KEYWORDS = {"yes", "yeah", "yep", "sure", "go ahead", "do it", "please", "ok", "okay"}
 _DECLINE_KEYWORDS = {"no", "cancel", "stop", "don't", "nevermind", "nope", "deny", "decline"}
+
+
+def _has_speech_content(text: str) -> bool:
+    """Return True if sanitized text contains at least one alphanumeric character."""
+    return bool(text) and any(ch.isalnum() for ch in text)
 
 
 class VoicePipeline:
@@ -73,6 +78,10 @@ class VoicePipeline:
             on_tool_event=self._emit,
         )
         self.active_agent: BaseAgent = self.router.registry.get_default()
+        self.state: str = "listening"
+        self._last_speaking_ended_at: float = 0.0
+        self._turn_lock = asyncio.Lock()
+        self._turn_seq = 0
         self._current_turn_task: asyncio.Task[None] | None = None
         self._is_interrupted = False
         self._turn_counter = 0
@@ -90,6 +99,10 @@ class VoicePipeline:
 
     async def _set_state(self, state: str) -> None:
         """State can be 'listening', 'thinking', or 'speaking'."""
+        previous = self.state
+        self.state = state
+        if previous == "speaking" and state != "speaking":
+            self._last_speaking_ended_at = time.monotonic()
         await self._emit({
             "type": "agent_state",
             "state": state,
@@ -101,51 +114,56 @@ class VoicePipeline:
         """Interrupt any ongoing agent generation or TTS audio playback."""
         logger.info("interrupt requested; canceling active turn")
         self._is_interrupted = True
+        if self.state == "speaking":
+            self._last_speaking_ended_at = time.monotonic()
         if self._current_turn_task is not None and not self._current_turn_task.done():
             self._current_turn_task.cancel()
 
+    async def _run_serialized_turn(
+        self,
+        label: str,
+        coro_factory: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Cancel any active turn, await unwinding, and execute sequentially."""
+        self._turn_seq += 1
+        my_seq = self._turn_seq
+        prev_task = self._current_turn_task
+        if prev_task is not None and not prev_task.done():
+            self.interrupt()
+            try:
+                await prev_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        async with self._turn_lock:
+            if self._turn_seq != my_seq:
+                return
+            set_log_context(session_id=self.session_id, conversation_id=self.session_id)
+            self._is_interrupted = False
+            task = asyncio.create_task(coro_factory())
+            self._current_turn_task = task
+            try:
+                await task
+            except asyncio.CancelledError:
+                logger.info("%s turn was canceled due to interruption", label)
+                await self._set_state("listening")
+            finally:
+                if self._current_turn_task is task:
+                    self._current_turn_task = None
+
     async def process_audio_turn(self, audio_data: bytes, sample_rate: int = 16000) -> None:
         """Coordinate a complete speech-in -> agent -> speech-out turn with cancellation support."""
-        # Set correlation context for structured logging
-        set_log_context(session_id=self.session_id, conversation_id=self.session_id)
-
-        # Cancel any previous turn that might still be running
-        self.interrupt()
-        self._is_interrupted = False
-
-        self._current_turn_task = asyncio.create_task(
-            self._run_turn(audio_data, sample_rate)
-        )
-        try:
-            await self._current_turn_task
-        except asyncio.CancelledError:
-            logger.info("audio turn was canceled due to interruption")
-            await self._set_state("listening")
-        finally:
-            self._current_turn_task = None
+        await self._run_serialized_turn("audio", lambda: self._run_turn(audio_data, sample_rate))
 
     async def process_text_turn(self, raw_text: str) -> None:
         """Process a typed input turn (skipping STT) through the full multi-agent pipeline."""
-        set_log_context(session_id=self.session_id, conversation_id=self.session_id)
-        self.interrupt()
-        self._is_interrupted = False
-
-        self._current_turn_task = asyncio.create_task(
-            self._run_text_turn(raw_text)
-        )
-        try:
-            await self._current_turn_task
-        except asyncio.CancelledError:
-            logger.info("text turn was canceled due to interruption")
-            await self._set_state("listening")
-        finally:
-            self._current_turn_task = None
+        await self._run_serialized_turn("text", lambda: self._run_text_turn(raw_text))
 
     async def _run_text_turn(self, raw_text: str) -> None:
         turn_start_time = time.perf_counter()
         transcript = sanitize_user_input(raw_text)
-        if not transcript:
-            logger.debug("empty text after sanitization")
+        if not _has_speech_content(transcript):
+            logger.debug("empty or punctuation-only text after sanitization")
             await self._set_state("listening")
             return
 
@@ -234,8 +252,8 @@ class VoicePipeline:
             await self._set_state("listening")
             return
 
-        if not transcript:
-            logger.debug("no transcript recognized from audio chunk")
+        if not _has_speech_content(transcript):
+            logger.debug("no meaningful transcript recognized from audio chunk")
             await self._set_state("listening")
             return
 
@@ -259,20 +277,14 @@ class VoicePipeline:
                 return
 
             transcript = cleaned_transcript
-            if not transcript:
+            if not _has_speech_content(transcript):
                 acknowledgement = "Yes, I'm listening."
                 await self._emit({
                     "type": "agent_transcript",
                     "text": acknowledgement,
                     "is_final": True,
                 })
-                await self._set_state("speaking")
-                async for chunk in self.tts.synthesize(acknowledgement):
-                    if self._is_interrupted:
-                        break
-                    if self.on_audio_chunk is not None:
-                        await self.on_audio_chunk(chunk)
-                await self._set_state("listening")
+                await self._play_tts(acknowledgement, context_label="wake-word acknowledgement")
                 return
 
         # Emit user transcript
@@ -286,6 +298,23 @@ class VoicePipeline:
             return
 
         await self._execute_turn(transcript, turn_metrics, turn_start_time)
+
+    async def _play_tts(self, text: str, *, context_label: str) -> None:
+        """Stream synthesized TTS audio safely without letting playback failures crash a turn."""
+        await self._set_state("speaking")
+        try:
+            async for chunk in self.tts.synthesize(text):
+                if self._is_interrupted:
+                    break
+                if self.on_audio_chunk is not None:
+                    try:
+                        await self.on_audio_chunk(chunk)
+                    except Exception as exc:
+                        logger.warning("audio chunk playback error (%s): %s", context_label, exc)
+        except Exception as exc:
+            logger.exception("TTS failure (%s): %s", context_label, exc)
+        if not self._is_interrupted:
+            await self._set_state("listening")
 
     async def _handle_limit_reached(
         self,
@@ -381,13 +410,7 @@ class VoicePipeline:
             self.context.conversation_history.append(
                 ChatMessage(role="assistant", content=refusal)
             )
-            await self._set_state("speaking")
-            async for chunk in self.tts.synthesize(refusal):
-                if self._is_interrupted:
-                    break
-                if self.on_audio_chunk is not None:
-                    await self.on_audio_chunk(chunk)
-            await self._set_state("listening")
+            await self._play_tts(refusal, context_label="desktop disabled refusal")
             return
 
         total_tool_time_ms = 0.0
@@ -878,7 +901,11 @@ class VoicePipeline:
             self.context.conversation_history = self.context.conversation_history[-20:]
 
         # Step 3b: Detect memorable facts and propose for confirmation
-        if self.context.user_id and self._pending_memory_content is None:
+        if (
+            self.context.user_id
+            and self._pending_memory_content is None
+            and len(transcript.split()) >= 5
+        ):
             try:
                 proposals = await self.memory_service.detect_and_propose_facts(
                     user_input=transcript,

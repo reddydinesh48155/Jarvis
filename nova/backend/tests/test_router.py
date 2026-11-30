@@ -115,3 +115,17 @@ async def test_router_with_new_custom_agent():
     assert agent.name == "math_specialist"
     assert agent.display_name == "Math Specialist"
 
+
+@pytest.mark.asyncio
+async def test_router_fast_routes_greetings_without_llm_call():
+    registry = create_default_registry()
+    llm = MockLLM(default_response="coding")
+    router = AgentRouter(registry=registry, llm=llm)
+
+    for greeting in ("Hi!", "Hello there", "Thank you."):
+        agent, reason = await router.route(greeting)
+        assert agent.name == "main_assistant"
+        assert "fast-path greeting" in reason
+
+    assert llm.recorded_messages == []
+

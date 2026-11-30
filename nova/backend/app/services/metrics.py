@@ -64,7 +64,7 @@ class TurnMetricsData:
 class MetricsTracker:
     """Manages telemetry recording and analytics aggregations across DB and in-memory buffer."""
 
-    def __init__(self, max_memory_entries: int = 1000, database_timeout_seconds: float = 0.5) -> None:
+    def __init__(self, max_memory_entries: int = 1000, database_timeout_seconds: float = 2.0) -> None:
         self.max_memory_entries = max_memory_entries
         self.database_timeout_seconds = database_timeout_seconds
         self._memory_records: deque[TurnMetricsData] = deque(maxlen=max_memory_entries)

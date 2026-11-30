@@ -156,11 +156,13 @@ class GroqSTT(HttpClientMixin, STTProvider):
         self,
         api_key: str | None = None,
         model: str | None = None,
+        language: str | None = None,
         timeout: float | None = None,
         base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key or settings.groq_api_key
         self.model = model or settings.groq_stt_model
+        self.language = settings.groq_stt_language if language is None else language
         self.timeout = timeout or settings.provider_timeout_seconds
         self.base_url = base_url.rstrip("/")
 
@@ -178,7 +180,13 @@ class GroqSTT(HttpClientMixin, STTProvider):
         url = f"{self.base_url}/audio/transcriptions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
         files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
-        data = {"model": self.model, "response_format": "json"}
+        data: dict[str, str] = {
+            "model": self.model,
+            "response_format": "json",
+            "temperature": "0.0",
+        }
+        if self.language and self.language.strip():
+            data["language"] = self.language.strip()
 
         try:
             client = self._get_http_client()

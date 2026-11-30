@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_llm_model: str = "qwen/qwen3.8-27b"
     groq_stt_model: str = "whisper-large-v3-turbo"
+    groq_stt_language: str = "en"
 
     gemini_api_key: str = ""
     gemini_llm_model: str = "gemini-3.5-flash-lite"

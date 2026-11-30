@@ -147,6 +147,12 @@ async def test_provider_chains_aclose_inner_providers():
             closed.append("stt")
 
     class _ClosableTTS(TTSProvider):
+        def __init__(self) -> None:
+            self.warmed = False
+
+        async def warm_up(self) -> None:
+            self.warmed = True
+
         async def synthesize(self, text: str) -> AsyncIterator[bytes]:
             yield b""
 
@@ -155,7 +161,11 @@ async def test_provider_chains_aclose_inner_providers():
 
     llm_chain = LLMChain([("closable", _ClosableLLM()), ("plain", MockWorkingLLM())])
     stt_chain = STTChain([("closable", _ClosableSTT())])
-    tts_chain = TTSChain([("closable", _ClosableTTS())])
+    tts_provider = _ClosableTTS()
+    tts_chain = TTSChain([("closable", tts_provider)])
+
+    await tts_chain.warm_up()
+    assert tts_provider.warmed is True
 
     await llm_chain.aclose()
     await stt_chain.aclose()
