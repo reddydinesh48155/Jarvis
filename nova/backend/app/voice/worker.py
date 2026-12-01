@@ -448,8 +448,8 @@ async def entrypoint(ctx: JobContext) -> None:
         async for audio_event in stream:
             if room_closing.is_set():
                 break
-            last_activity_time = time.monotonic()
-            is_agent_speaking = getattr(pipeline, "state", "listening") == "speaking"
+            pipeline_state = getattr(pipeline, "state", "listening")
+            is_agent_speaking = pipeline_state == "speaking"
             last_ended = getattr(pipeline, "_last_speaking_ended_at", 0.0)
             in_echo_cooldown = (
                 not is_agent_speaking
@@ -461,6 +461,8 @@ async def entrypoint(ctx: JobContext) -> None:
                 is_agent_speaking=is_agent_speaking,
                 in_echo_cooldown=in_echo_cooldown,
             )
+            if speaking_now or completed_frames is not None or pipeline_state != "listening":
+                last_activity_time = time.monotonic()
 
             # User Interruption: if user begins speaking while agent is actively speaking, interrupt!
             if speaking_now and pipeline_task is not None and not pipeline_task.done() and is_agent_speaking:

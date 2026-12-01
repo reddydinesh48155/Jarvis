@@ -204,6 +204,7 @@ async def test_gemini_stream_and_error_sanitization(monkeypatch):
 @pytest.mark.asyncio
 async def test_deepgram_tts_requests_48khz_sample_rate(monkeypatch):
     captured_urls: list[str] = []
+    secret = "dg_secret_never_leak"
 
     class _StreamCtx:
         status_code = 200
@@ -215,17 +216,39 @@ async def test_deepgram_tts_requests_48khz_sample_rate(monkeypatch):
             return False
 
         async def aiter_bytes(self, chunk_size: int = 4096):
-            yield b"\x00\x00" * 16
+            yield b"\x01\x02\x03"
+            yield b"\x04\x05\x06\x07\x08"
 
     def mock_stream(self, method, url, *args, **kwargs):
         captured_urls.append(str(url))
         return _StreamCtx()
 
     monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream)
-    tts = DeepgramTTS(api_key="dg_test123")
+    tts = DeepgramTTS(api_key=secret)
     audio = [c async for c in tts.synthesize("Hello")]
-    assert len(audio) == 1
+    assert audio == [b"\x01\x02", b"\x03\x04\x05\x06\x07\x08"]
     assert captured_urls and "sample_rate=48000" in captured_urls[0]
+    assert "container=none" in captured_urls[0]
+
+    def mock_stream_fail(self, method, url, *args, **kwargs):
+        raise httpx.ConnectError(f"Connection to https://api.deepgram.com/v1/speak?token={secret} failed")
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream_fail)
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in tts.synthesize("Hello"):
+            pass
+    assert secret not in str(exc_info.value)
+    assert "https://" not in str(exc_info.value)
+
+    async def mock_stt_fail(self, url, *args, **kwargs):
+        raise httpx.ConnectError(f"Bad URL https://api.deepgram.com/v1/listen key={secret}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_stt_fail)
+    stt = DeepgramSTT(api_key=secret)
+    with pytest.raises(ProviderError) as stt_exc:
+        await stt.transcribe(b"\x00\x00" * 100)
+    assert secret not in str(stt_exc.value)
+    assert "https://" not in str(stt_exc.value)
 
 
 @pytest.mark.asyncio

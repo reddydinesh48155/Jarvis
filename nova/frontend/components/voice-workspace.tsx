@@ -492,6 +492,15 @@ export function VoiceWorkspace() {
               transcript: data.transcript,
             });
             setTimeout(() => setWakeWordNotice(null), 4000);
+          } else if (data.type === "session_terminated") {
+            intentionalDisconnectRef.current = true;
+            clearReconnectTimer();
+            const message =
+              data.reason === "idle_timeout"
+                ? `Voice session disconnected after ${data.limit_seconds ?? 300}s of inactivity.`
+                : `Voice session ended (${data.reason || "session limit reached"}).`;
+            setError(message);
+            void room.disconnect();
           } else if (data.type === "error") {
             setError(data.message || "An error occurred during voice processing.");
           }

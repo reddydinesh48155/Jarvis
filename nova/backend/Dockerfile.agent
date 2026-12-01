@@ -25,10 +25,10 @@ COPY pyproject.toml ./
 RUN --mount=type=bind,from=builder,source=/build/wheels,target=/tmp/wheels \
     python -m pip install --no-cache-dir /tmp/wheels/*.whl piper-tts \
     && python -m piper.download_voices --data-dir /app en_US-lessac-medium \
-    && find /usr/local/lib/python3.11 -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+    && chown -R nova:nova /app \
+    && find /usr/local/lib/python3.11/site-packages -type d \( -name "__pycache__" -o -name "tests" -o -name "test" \) -exec rm -rf {} + 2>/dev/null || true
 
 COPY --chown=nova:nova app ./app
-RUN chown -R nova:nova /app
 
 USER nova
 

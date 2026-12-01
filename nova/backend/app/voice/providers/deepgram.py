@@ -10,7 +10,14 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.core.config import settings
-from app.voice.providers.base import HttpClientMixin, ProviderError, STTProvider, TTSProvider
+from app.voice.providers.base import (
+    HttpClientMixin,
+    ProviderError,
+    STTProvider,
+    TTSProvider,
+    sanitize_error_text,
+    sanitize_httpx_error,
+)
 from app.voice.providers.groq import pcm_to_wav
 
 logger = logging.getLogger("nova.voice.providers.deepgram")
@@ -62,15 +69,17 @@ class DeepgramSTT(HttpClientMixin, STTProvider):
                     return str(alternatives[0].get("transcript", "")).strip()
             return ""
         except httpx.TimeoutException as exc:
-            raise ProviderError(f"Deepgram STT timed out after {self.timeout}s: {exc}") from exc
+            raise ProviderError(
+                f"Deepgram STT timed out after {self.timeout}s: {sanitize_httpx_error(exc, self.api_key)}"
+            ) from exc
         except httpx.HTTPStatusError as exc:
             raise ProviderError(
-                f"Deepgram STT HTTP error {exc.response.status_code}: {exc.response.text}"
+                f"Deepgram STT HTTP error {exc.response.status_code}: {sanitize_httpx_error(exc, self.api_key)}"
             ) from exc
         except Exception as exc:
             if isinstance(exc, ProviderError):
                 raise
-            raise ProviderError(f"Deepgram STT failed: {exc}") from exc
+            raise ProviderError(f"Deepgram STT failed: {sanitize_httpx_error(exc, self.api_key)}") from exc
 
 
 class DeepgramTTS(HttpClientMixin, TTSProvider):
@@ -103,7 +112,10 @@ class DeepgramTTS(HttpClientMixin, TTSProvider):
         if not self.is_configured:
             raise ProviderError("Deepgram API key is not configured")
 
-        url = f"{self.base_url}/speak?model={self.model}&encoding=linear16&sample_rate={self.sample_rate}"
+        url = (
+            f"{self.base_url}/speak?model={self.model}"
+            f"&encoding=linear16&sample_rate={self.sample_rate}&container=none"
+        )
         headers = {
             "Authorization": f"Token {self.api_key}",
             "Content-Type": "application/json",
@@ -117,16 +129,25 @@ class DeepgramTTS(HttpClientMixin, TTSProvider):
                     raise ProviderError("Deepgram TTS rate limit exceeded (429)")
                 if response.status_code >= 400:
                     body = await response.aread()
+                    safe_body = sanitize_error_text(body.decode(errors="ignore"), secret=self.api_key)
                     raise ProviderError(
-                        f"Deepgram TTS HTTP error {response.status_code}: {body.decode(errors='ignore')}"
+                        f"Deepgram TTS HTTP error {response.status_code}: {safe_body}"
                     )
+                pending = b""
                 async for chunk in response.aiter_bytes(chunk_size=self.chunk_size):
-                    if chunk:
-                        yield chunk
+                    if not chunk:
+                        continue
+                    buf = pending + chunk
+                    usable_len = len(buf) - (len(buf) % 2)
+                    if usable_len > 0:
+                        yield buf[:usable_len]
+                    pending = buf[usable_len:]
         except httpx.TimeoutException as exc:
-            raise ProviderError(f"Deepgram TTS timed out after {self.timeout}s: {exc}") from exc
+            raise ProviderError(
+                f"Deepgram TTS timed out after {self.timeout}s: {sanitize_httpx_error(exc, self.api_key)}"
+            ) from exc
         except Exception as exc:
             if isinstance(exc, ProviderError):
                 raise
-            raise ProviderError(f"Deepgram TTS failed: {exc}") from exc
+            raise ProviderError(f"Deepgram TTS failed: {sanitize_httpx_error(exc, self.api_key)}") from exc
 
