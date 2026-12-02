@@ -45,94 +45,120 @@ class FastPathCommand:
 
 # ── Pattern definitions ──────────────────────────────────────────────
 
-# "open|launch|start <app_or_site>"
-_OPEN_RE = re.compile(
-    r"(?:open|launch|start|run)\s+(.+?)(?:\s+(?:and|then|,)\s+|$)",
+# Optional wake-word / polite request prefix allowed at start of utterance
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey\s+)?jarvis\s*[,:]?\s*)?"
+    r"(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?",
     re.IGNORECASE,
+)
+
+# Command separator between chained commands, requiring a command verb after the
+# separator so search queries like "cats and dogs" are not split prematurely.
+_CLAUSE_END_RE = (
+    r"(?:"
+    r"\s*(?:,\s*(?:and\s+)?|\s+(?:and\s+then|then|and)\s+)"
+    r"(?=(?:please\s+)?(?:open|launch|start|run|search|play|google|youtube)\b)"
+    r"|[.!?\s]*$"
+    r")"
 )
 
 # "search google|youtube for <query>"
 _SEARCH_RE = re.compile(
-    r"(?:search)\s+(google|youtube)\s+(?:for)\s+(.+?)(?:\s+(?:and|then|,)\s+|$)",
+    rf"^(?:please\s+)?search\s+(google|youtube)\s+for\s+(.+?){_CLAUSE_END_RE}",
     re.IGNORECASE,
 )
 
 # "play <query> on youtube"
 _PLAY_RE = re.compile(
-    r"(?:play)\s+(.+?)\s+(?:on)\s+(?:youtube|utube|you\s*tube)",
+    rf"^(?:please\s+)?play\s+(.+?)\s+on\s+(?:youtube|utube|you\s*tube){_CLAUSE_END_RE}",
     re.IGNORECASE,
 )
 
-# "google <query>" / "youtube <query>"  (bare engine name as verb)
+# "open|launch|start|run <app_or_site>"
+_OPEN_RE = re.compile(
+    rf"^(?:please\s+)?(?:open|launch|start|run)\s+(.+?){_CLAUSE_END_RE}",
+    re.IGNORECASE,
+)
+
+# "google <query>" / "youtube <query>" (bare engine name as imperative verb;
+# reject subject-verb sentences such as "YouTube is down" or "Google says ...")
 _BARE_SEARCH_RE = re.compile(
-    r"^(google|youtube)\s+(.+?)(?:\s+(?:and|then|,)\s+|$)",
+    r"^(?:please\s+)?(google|youtube)\s+"
+    r"(?!(?:is|are|was|were|has|have|had|will|won'?t|would|can|can'?t|could|should|"
+    r"do|does|doesn'?t|did|didn'?t|says|said|shows|makes|needs|keeps|stopped|"
+    r"crashed|failed|and|or|vs|versus)\b)"
+    rf"(.+?){_CLAUSE_END_RE}",
     re.IGNORECASE,
 )
 
 
-def _try_parse_search(text: str) -> list[FastPathCommand]:
-    """Try to parse search commands from the text."""
-    commands: list[FastPathCommand] = []
-
-    # "search google/youtube for ..."
-    for m in _SEARCH_RE.finditer(text):
+def _match_next_clause(text: str) -> tuple[FastPathCommand, str] | None:
+    """Parse a single anchored command clause from the start of ``text``."""
+    m = _SEARCH_RE.match(text)
+    if m:
         engine = m.group(1).lower()
         query = m.group(2).strip()
-        url, err = validate_search_web(engine, query)
+        url, _ = validate_search_web(engine, query)
         if url:
             display = "Google" if engine == "google" else "YouTube"
-            commands.append(FastPathCommand(
+            return FastPathCommand(
                 action="search_web",
                 params={"engine": engine, "query": query, "url": url},
                 reply=f"Searching {display} for \"{query}\".",
-            ))
+            ), text[m.end():].lstrip()
+        return None
 
-    # "play <query> on youtube"
-    for m in _PLAY_RE.finditer(text):
+    m = _PLAY_RE.match(text)
+    if m:
         query = m.group(1).strip()
-        url, err = validate_search_web("youtube", query)
+        url, _ = validate_search_web("youtube", query)
         if url:
-            commands.append(FastPathCommand(
+            return FastPathCommand(
                 action="search_web",
                 params={"engine": "youtube", "query": query, "url": url},
                 reply=f"Playing \"{query}\" on YouTube.",
-            ))
+            ), text[m.end():].lstrip()
+        return None
 
-    return commands
-
-
-def _try_parse_open(text: str) -> list[FastPathCommand]:
-    """Try to parse open/launch commands from the text."""
-    commands: list[FastPathCommand] = []
-
-    for m in _OPEN_RE.finditer(text):
+    m = _OPEN_RE.match(text)
+    if m:
         target = m.group(1).strip().rstrip(".,;!?")
-
-        # Try as an application first
         canonical_app = resolve_app_name(target)
         if canonical_app is not None:
             from app.desktop.validators import get_allowed_apps
             display = get_allowed_apps()[canonical_app]["display_name"]
-            commands.append(FastPathCommand(
+            return FastPathCommand(
                 action="open_app",
                 params={"app": canonical_app},
                 reply=f"Opening {display}.",
-            ))
-            continue
+            ), text[m.end():].lstrip()
 
-        # Try as a site
         domain = resolve_site_domain(target)
         if domain is not None:
             from app.desktop.validators import get_allowed_sites
             display = get_allowed_sites()[domain]["display_name"]
-            commands.append(FastPathCommand(
+            return FastPathCommand(
                 action="open_site",
                 params={"site": domain, "url": f"https://www.{domain}"},
                 reply=f"Opening {display}.",
-            ))
-            continue
+            ), text[m.end():].lstrip()
+        return None
 
-    return commands
+    m = _BARE_SEARCH_RE.match(text)
+    if m:
+        engine = m.group(1).lower()
+        query = m.group(2).strip()
+        url, _ = validate_search_web(engine, query)
+        if url:
+            display = "Google" if engine == "google" else "YouTube"
+            return FastPathCommand(
+                action="search_web",
+                params={"engine": engine, "query": query, "url": url},
+                reply=f"Searching {display} for \"{query}\".",
+            ), text[m.end():].lstrip()
+        return None
+
+    return None
 
 
 def parse_fast_path(transcript: str) -> list[FastPathCommand] | None:
@@ -148,27 +174,18 @@ def parse_fast_path(transcript: str) -> list[FastPathCommand] | None:
         return None
 
     text = transcript.strip()
+    prefix_match = _POLITE_PREFIX_RE.match(text)
+    remaining = text[prefix_match.end():].strip() if prefix_match else text
+    if not remaining:
+        return None
+
     commands: list[FastPathCommand] = []
-
-    # Try searches first (more specific patterns)
-    commands.extend(_try_parse_search(text))
-
-    # Then open/launch commands
-    commands.extend(_try_parse_open(text))
-
-    # Also try bare "google <query>" / "youtube <query>"
-    if not commands:
-        for m in _BARE_SEARCH_RE.finditer(text):
-            engine = m.group(1).lower()
-            query = m.group(2).strip()
-            url, err = validate_search_web(engine, query)
-            if url:
-                display = "Google" if engine == "google" else "YouTube"
-                commands.append(FastPathCommand(
-                    action="search_web",
-                    params={"engine": engine, "query": query, "url": url},
-                    reply=f"Searching {display} for \"{query}\".",
-                ))
+    while remaining:
+        parsed = _match_next_clause(remaining)
+        if parsed is None:
+            return None
+        cmd, remaining = parsed
+        commands.append(cmd)
 
     if not commands:
         return None

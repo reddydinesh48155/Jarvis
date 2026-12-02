@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import Float, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -122,8 +122,9 @@ class LongTermMemory:
         dialect_name = db.bind.dialect.name if db.bind else "sqlite"
 
         if dialect_name == "postgresql":
-            # Use pgvector cosine distance operator
-            vector_distance = UserMemory.embedding.op("<=>")(query_vector).label("vector_distance")
+            # Use pgvector cosine distance operator with Float return_type so
+            # SQLAlchemy does not run EmbeddingVector's Vector parser on the scalar.
+            vector_distance = UserMemory.embedding.op("<=>", return_type=Float)(query_vector).label("vector_distance")
             statement = (
                 select(UserMemory)
                 .add_columns(vector_distance)
@@ -136,7 +137,7 @@ class LongTermMemory:
             hits: list[MemoryHit] = []
             for row in rows:
                 memory = row[0]
-                distance = row[1]
+                distance = float(row[1])
                 score = 1.0 - distance
                 if score >= threshold:
                     hits.append(MemoryHit(

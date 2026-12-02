@@ -756,3 +756,120 @@ class TestCompanionCallerKindAndConfirmation:
         assert latest.tool_name == "open_application"
         assert latest.user_id == "audit_user"
 
+
+
+class TestFastPathConversationalRegression:
+    """Regression tests ensuring conversational questions/fragments do not trigger fast-path."""
+
+    @pytest.mark.parametrize(
+        "utterance",
+        [
+            "How do I open VS Code?",
+            "Why won't my PC launch Chrome?",
+            "How do I search Google for papers?",
+            "What is YouTube?",
+            "Can you explain how to open notepad?",
+            "Could you tell me why Chrome won't launch?",
+            "You can play music on YouTube while working",
+            "or up on YouTube.",
+            "on YouTube",
+            "YouTube is down right now",
+            "Google says it will rain today",
+            "Please don't open notepad",
+            "open notepad and explain how it works",
+        ],
+    )
+    def test_conversational_questions_and_fragments_return_none(self, utterance: str):
+        from app.desktop.fast_path import parse_fast_path
+
+        assert parse_fast_path(utterance) is None
+
+    def test_polite_and_compound_commands_still_match(self):
+        from app.desktop.fast_path import parse_fast_path
+
+        cmds = parse_fast_path("please open notepad")
+        assert cmds is not None and len(cmds) == 1
+        assert cmds[0].action == "open_app"
+        assert cmds[0].params["app"] == "notepad"
+
+        cmds = parse_fast_path("can you open youtube?")
+        assert cmds is not None and len(cmds) == 1
+        assert cmds[0].action == "open_site"
+        assert cmds[0].params["site"] == "youtube.com"
+
+        cmds = parse_fast_path("could you please search google for fastapi?")
+        assert cmds is not None and len(cmds) == 1
+        assert cmds[0].action == "search_web"
+        assert cmds[0].params["engine"] == "google"
+        assert cmds[0].params["query"] == "fastapi"
+
+        cmds = parse_fast_path("open notepad and search youtube for lo-fi music")
+        assert cmds is not None and len(cmds) == 2
+        assert cmds[0].action == "open_app"
+        assert cmds[0].params["app"] == "notepad"
+        assert cmds[1].action == "search_web"
+        assert cmds[1].params["engine"] == "youtube"
+        assert cmds[1].params["query"] == "lo-fi music"
+
+        cmds = parse_fast_path("search google for cats and dogs")
+        assert cmds is not None and len(cmds) == 1
+        assert cmds[0].params["query"] == "cats and dogs"
+
+        cmds = parse_fast_path("google python asyncio")
+        assert cmds is not None and len(cmds) == 1
+        assert cmds[0].action == "search_web"
+        assert cmds[0].params["engine"] == "google"
+        assert cmds[0].params["query"] == "python asyncio"
+
+
+class TestDeniedDesktopAuditLogging:
+    """Regression tests ensuring denied desktop tool calls log failure in audit records."""
+
+    @pytest.mark.asyncio
+    async def test_open_website_denied_logs_failure_audit(self):
+        from app.tools.audit import audit_logger
+        from app.tools.base import ToolContext
+        from app.tools.builtin.desktop_tools import OpenWebsiteTool
+
+        audit_logger.clear_memory_logs()
+        tool = OpenWebsiteTool()
+        ctx = ToolContext(
+            user_id="user_denied_site",
+            confirmed=True,
+            metadata={"desktop_actions_enabled": False},
+        )
+        result = await tool.run({"site": "youtube.com"}, ctx)
+
+        assert result.success is False
+        assert result.data["code"] == "denied"
+        assert "disabled" in (result.error or "").lower()
+
+        recent = audit_logger.get_recent_logs(limit=1)
+        assert len(recent) == 1
+        assert recent[0].tool_name == "open_website"
+        assert recent[0].success is False
+        assert "disabled" in (recent[0].error_message or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_open_application_denied_logs_failure_audit(self):
+        from app.tools.audit import audit_logger
+        from app.tools.base import ToolContext
+        from app.tools.builtin.desktop_tools import OpenApplicationTool
+
+        audit_logger.clear_memory_logs()
+        tool = OpenApplicationTool()
+        ctx = ToolContext(
+            user_id="user_denied_app",
+            confirmed=True,
+            metadata={"desktop_actions_enabled": False},
+        )
+        result = await tool.run({"app": "notepad"}, ctx)
+
+        assert result.success is False
+        assert result.data["code"] == "denied"
+
+        recent = audit_logger.get_recent_logs(limit=1)
+        assert len(recent) == 1
+        assert recent[0].tool_name == "open_application"
+        assert recent[0].success is False
+        assert "disabled" in (recent[0].error_message or "").lower()

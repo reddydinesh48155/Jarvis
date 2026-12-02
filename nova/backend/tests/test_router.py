@@ -129,3 +129,64 @@ async def test_router_fast_routes_greetings_without_llm_call():
 
     assert llm.recorded_messages == []
 
+
+
+class TestDesktopRoutingHardening:
+    """Regression tests preventing conversational queries from misrouting to DesktopAgent."""
+
+    @pytest.mark.asyncio
+    async def test_router_excludes_desktop_when_disabled_in_context(self):
+        from app.agents.base import AgentContext
+        from app.agents.router import AgentRouter
+        from app.voice.providers.mock import MockLLM
+
+        llm = MockLLM(default_response="desktop")
+        router = AgentRouter(llm=llm)
+        ctx = AgentContext(metadata={"desktop_actions_enabled": False})
+
+        agent, reason = await router.route("or up on YouTube.", context=ctx)
+        assert agent.name == "main_assistant"
+        assert "disabled" in reason
+        system_prompt = llm.recorded_messages[-1][0].content
+        assert "\n- desktop:" not in system_prompt
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "How do I open VS Code?",
+            "Why won't my PC launch Chrome?",
+            "What is YouTube?",
+            "Can you explain how to search Google for papers?",
+            "or up on YouTube.",
+            "on YouTube",
+        ],
+    )
+    async def test_router_does_not_route_questions_or_fragments_to_desktop(self, query: str):
+        from app.agents.base import AgentContext
+        from app.agents.router import AgentRouter
+        from app.voice.providers.mock import MockLLM
+
+        llm = MockLLM(default_response="desktop")
+        router = AgentRouter(llm=llm)
+
+        agent, _ = await router.route(
+            query,
+            context=AgentContext(metadata={"desktop_actions_enabled": True}),
+        )
+        assert agent.name == "main_assistant"
+
+    @pytest.mark.asyncio
+    async def test_router_still_allows_explicit_desktop_when_enabled(self):
+        from app.agents.base import AgentContext
+        from app.agents.router import AgentRouter
+        from app.voice.providers.mock import MockLLM
+
+        llm = MockLLM(default_response="desktop")
+        router = AgentRouter(llm=llm)
+
+        agent, _ = await router.route(
+            "pull up my code editor",
+            context=AgentContext(metadata={"desktop_actions_enabled": True}),
+        )
+        assert agent.name == "desktop"

@@ -10,7 +10,7 @@ from pathlib import PurePath
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Float, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -270,7 +270,7 @@ class RAGService:
         bind = db.get_bind()
         vector_distance = None
         if bind.dialect.name == "postgresql":
-            vector_distance = KnowledgeChunk.embedding.op("<=>")(query_vector).label("vector_distance")
+            vector_distance = KnowledgeChunk.embedding.op("<=>", return_type=Float)(query_vector).label("vector_distance")
             statement = statement.add_columns(vector_distance).order_by(vector_distance)
         statement = statement.limit(self.candidate_limit)
         rows = (await db.execute(statement)).all()

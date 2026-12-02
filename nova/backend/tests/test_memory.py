@@ -473,3 +473,77 @@ class TestMemoryContextInjection:
         system_msgs = [m for m in messages if m.role == "system"]
         assert len(system_msgs) == 1  # only main system prompt
 
+
+
+class TestLongTermMemoryPostgresPgvector:
+    """Regression tests for PostgreSQL pgvector distance retrieval in LongTermMemory."""
+
+    @pytest.mark.asyncio
+    async def test_postgres_pgvector_distance_uses_float_return_type(self) -> None:
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from sqlalchemy import Float
+        from sqlalchemy.dialects import postgresql
+        from app.db.models import UserMemory
+        from app.rag.embeddings import HashEmbeddingProvider
+
+        user_id = uuid4()
+        memory = UserMemory(
+            id=uuid4(),
+            user_id=user_id,
+            content="User prefers concise Python examples.",
+            category="preference",
+            embedding=[0.0] * 768,
+            created_at=datetime.now(timezone.utc),
+        )
+
+        pg_dialect = postgresql.dialect()
+        captured: dict[str, object] = {}
+
+        class FakeResult:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def all(self) -> list[tuple[object, ...]]:
+                return self._rows
+
+        class FakePostgresSession:
+            bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+            async def execute(self, statement):
+                if "select_stmt" not in captured:
+                    captured["select_stmt"] = statement
+                    dist_col = statement.selected_columns["vector_distance"]
+                    processor = dist_col.type.result_processor(pg_dialect, None)
+                    raw_distance = 0.2
+                    processed_distance = (
+                        processor(raw_distance) if processor is not None else raw_distance
+                    )
+                    return FakeResult([(memory, processed_distance)])
+                captured["update_stmt"] = statement
+                return FakeResult([])
+
+            async def commit(self) -> None:
+                captured["committed"] = True
+
+        ltm = LongTermMemory(embedding_provider=HashEmbeddingProvider())
+        hits = await ltm.search(
+            db=FakePostgresSession(),
+            user_id=user_id,
+            query="python preference",
+            top_k=3,
+            min_relevance=0.5,
+        )
+
+        assert "select_stmt" in captured
+        select_stmt = captured["select_stmt"]
+        dist_col = select_stmt.selected_columns["vector_distance"]  # type: ignore[attr-defined]
+        assert isinstance(dist_col.type, Float)
+        compiled_sql = str(select_stmt.compile(dialect=pg_dialect))  # type: ignore[attr-defined]
+        assert "<=>" in compiled_sql
+
+        assert len(hits) == 1
+        assert isinstance(hits[0].score, float)
+        assert hits[0].score == pytest.approx(0.8)
+        assert hits[0].content == "User prefers concise Python examples."
+        assert captured.get("committed") is True

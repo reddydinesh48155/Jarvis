@@ -798,6 +798,15 @@ class VoicePipeline:
             logger.debug("Non-fatal usage check error: %s", exc)
 
         # Step 2: Intent classification & multi-agent routing
+        if self.context.user_id:
+            try:
+                user_settings = await get_user_desktop_settings(self.context.user_id)
+                self.context.metadata["desktop_actions_enabled"] = bool(
+                    user_settings.get("desktop_actions_enabled", False)
+                )
+            except Exception as exc:
+                logger.debug("Could not load desktop settings for router context: %s", exc)
+
         selected_agent, routing_reason = await self.router.route(
             user_input=transcript,
             context=self.context,

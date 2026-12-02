@@ -224,3 +224,68 @@ def test_document_api_upload_list_and_delete(client, rag_service):
         assert client.get("/documents", headers=headers).json()["documents"] == []
     finally:
         app.dependency_overrides.pop(get_rag_service, None)
+
+
+@pytest.mark.asyncio
+async def test_postgres_pgvector_distance_uses_float_return_type(rag_service):
+    """Regression: PostgreSQL <=> distance must resolve to Float, not Vector."""
+    from types import SimpleNamespace
+    from sqlalchemy import Float
+    from sqlalchemy.dialects import postgresql
+    from app.db.models import KnowledgeDocument
+
+    user_id = uuid4()
+    doc_id = uuid4()
+    chunk_id = uuid4()
+    doc = KnowledgeDocument(
+        id=doc_id,
+        user_id=user_id,
+        filename="leave-policy.txt",
+        content_type="text/plain",
+        size_bytes=64,
+        status="indexed",
+    )
+    chunk = KnowledgeChunk(
+        id=chunk_id,
+        document_id=doc_id,
+        user_id=user_id,
+        chunk_index=0,
+        content="Employees receive 18 days of annual paid leave.",
+        page_number=1,
+        section="Leave Policy",
+        embedding=[0.0] * 768,
+    )
+
+    pg_dialect = postgresql.dialect()
+    captured = {}
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class FakePostgresSession:
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        async def execute(self, statement):
+            captured["statement"] = statement
+            dist_col = statement.selected_columns["vector_distance"]
+            processor = dist_col.type.result_processor(pg_dialect, None)
+            raw_distance = 0.15
+            processed_distance = processor(raw_distance) if processor is not None else raw_distance
+            return FakeResult([(chunk, doc, processed_distance)])
+
+    hits = await rag_service.search(FakePostgresSession(), user_id, "annual paid leave", top_k=3)
+
+    assert "statement" in captured
+    dist_col = captured["statement"].selected_columns["vector_distance"]
+    assert isinstance(dist_col.type, Float)
+    compiled_sql = str(captured["statement"].compile(dialect=pg_dialect))
+    assert "<=>" in compiled_sql
+    assert len(hits) == 1
+    assert isinstance(hits[0].score, float)
+    assert hits[0].score > 0.55
+    assert "18 days" in hits[0].content

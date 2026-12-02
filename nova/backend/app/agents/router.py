@@ -26,6 +26,35 @@ _GREETING_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_DESKTOP_QUESTION_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:what|why|when|where|who|which|whom|whose|how)\b|"
+    r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+    r"(?:explain|describe|tell\s+me|teach\s+me|show\s+me\s+how)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FRAGMENT_LEADIN_RE = re.compile(
+    r"^(?:on|or|in|at|to|for|of|with|from|by|about|and|but|so)\b",
+    re.IGNORECASE,
+)
+
+_DESKTOP_ACTION_VERB_RE = re.compile(
+    r"\b(?:open|launch|start|run|search|play|"
+    r"pull\s+up|bring\s+up|visit|go\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_non_command_for_desktop(text: str) -> bool:
+    """Return True when text is clearly an informational question or fragment."""
+    if _DESKTOP_QUESTION_PREFIX_RE.match(text):
+        return True
+    if _FRAGMENT_LEADIN_RE.match(text) and not _DESKTOP_ACTION_VERB_RE.search(text):
+        return True
+    return False
+
 
 class AgentRouter:
     """Classifies user intent and routes incoming requests to the optimal agent."""
@@ -44,13 +73,27 @@ class AgentRouter:
         self.llm = llm
         self.fast_route_greetings = fast_route_greetings
 
-    def _build_classification_prompt(self) -> str:
+    def _build_classification_prompt(self, exclude_agents: set[str] | None = None) -> str:
+        default_name = self.registry.get_default().name
+        excluded = (exclude_agents or set()) - {default_name}
+
         agent_descriptions = []
+        included_names: set[str] = set()
         for agent in self.registry.list_agents():
+            if agent.name in excluded:
+                continue
             agent_descriptions.append(f"- {agent.name}: {agent.description}")
+            included_names.add(agent.name)
 
         agents_bullet_list = "\n".join(agent_descriptions)
-        default_name = self.registry.get_default().name
+
+        desktop_rule = ""
+        if "desktop" in included_names:
+            desktop_rule = (
+                "\n4. Only choose 'desktop' for explicit action commands asking to open/launch an "
+                "app or website or search the web — NEVER for questions about apps/websites "
+                "(e.g., 'How do I open VS Code?') or incomplete fragments (e.g., 'on YouTube')."
+            )
 
         return (
             "You are a lightweight intent classifier for NOVA voice assistant.\n"
@@ -60,7 +103,9 @@ class AgentRouter:
             f"Rules:\n"
             f"1. Reply with ONLY the exact agent name (e.g., '{default_name}').\n"
             f"2. Do not explain your choice. Output nothing else.\n"
-            f"3. If the request is a greeting, general chat, or ambiguous, choose '{default_name}'."
+            f"3. If the request is a greeting, general chat, informational question, "
+            f"troubleshooting, incomplete fragment, or ambiguous, choose '{default_name}'."
+            f"{desktop_rule}"
         )
 
     def _sanitize_agent_name(self, raw_output: str) -> str:
@@ -94,8 +139,13 @@ class AgentRouter:
             logger.info("no LLM provider configured; using default agent '%s'", default_agent.name)
             return default_agent, "no router llm provided"
 
+        desktop_disabled = bool(
+            context is not None and context.metadata.get("desktop_actions_enabled") is False
+        )
+        exclude_agents = {"desktop"} if (desktop_disabled and default_agent.name != "desktop") else set()
+
         # Build prompt using registered agents dynamically
-        system_prompt = self._build_classification_prompt()
+        system_prompt = self._build_classification_prompt(exclude_agents=exclude_agents)
         prompt_messages = [
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=f"Request: {clean_input}"),
@@ -111,6 +161,27 @@ class AgentRouter:
             selected_agent = self.registry.get(candidate_name)
 
             if selected_agent is not None:
+                if selected_agent.name in exclude_agents:
+                    logger.info(
+                        "agent '%s' disabled for user; routing '%s' to default agent '%s'",
+                        selected_agent.name,
+                        clean_input[:30],
+                        default_agent.name,
+                    )
+                    return default_agent, "desktop actions disabled; routed to default"
+
+                if (
+                    selected_agent.name == "desktop"
+                    and default_agent.name != "desktop"
+                    and _looks_like_non_command_for_desktop(clean_input)
+                ):
+                    logger.info(
+                        "prevented non-command '%s' from routing to 'desktop'; using default agent '%s'",
+                        clean_input[:30],
+                        default_agent.name,
+                    )
+                    return default_agent, "non-command query routed to default"
+
                 logger.info(
                     "successfully routed '%s' to agent '%s' (%s)",
                     clean_input[:30],

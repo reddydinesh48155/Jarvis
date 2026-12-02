@@ -169,21 +169,32 @@ class BaseTool(ABC):
                 timeout=self.timeout_seconds,
             )
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+            is_denied = (
+                isinstance(result_data, dict)
+                and result_data.get("ok") is False
+                and result_data.get("code") == "denied"
+            )
+            denied_message = (
+                str(result_data.get("message") or "Action denied")
+                if is_denied
+                else None
+            )
             await audit_logger.log_tool_call(
                 tool_name=self.name,
                 user_id=ctx.user_id,
                 input_params=raw_input,
                 output_result=result_data,
-                success=True,
-                error_message=None,
+                success=not is_denied,
+                error_message=denied_message,
                 permission_level=self.permission_level,
                 requires_confirmation=False,
                 confirmed=ctx.confirmed,
                 execution_time_ms=elapsed_ms,
             )
             return ToolResult(
-                success=True,
+                success=not is_denied,
                 data=result_data,
+                error=denied_message,
                 permission_level=self.permission_level,
                 execution_time_ms=elapsed_ms,
             )

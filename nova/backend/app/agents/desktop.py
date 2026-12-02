@@ -15,10 +15,12 @@ class DesktopAgent(BaseAgent):
     name = "desktop"
     display_name = "JARVIS Desktop"
     description = (
-        "Handles desktop control requests: opening applications (Notepad, VS Code, Calculator), "
-        "opening websites (YouTube, Google), and web searches. Use when the user asks to "
-        "launch, open, start, or search — even fuzzy requests like 'pull up my code editor' "
-        "or 'show me YouTube'. Does NOT support closing apps, deleting files, or running "
+        "Handles explicit desktop control commands: opening applications (Notepad, VS Code, Calculator), "
+        "opening websites (YouTube, Google), and web searches. Use ONLY when the user explicitly asks "
+        "or commands you to launch, open, start, or search an app or website right now. Do NOT use "
+        "for informational questions (e.g., 'How do I open VS Code?', 'What is YouTube?'), "
+        "troubleshooting, general conversation mentioning apps or websites, or incomplete speech "
+        "fragments (e.g., 'on YouTube'). Does NOT support closing apps, deleting files, or running "
         "arbitrary commands."
     )
     system_prompt = (
